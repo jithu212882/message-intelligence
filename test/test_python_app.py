@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from main import create_app
+from py_db import MessageDatabase
+from py_llm import analyze_message_sync, analyze_with_llm, analyze_with_retry
+from py_validator import validate_analysis
+
+
+def test_valid_message_immediate_analysis_and_entities() -> None:
+    db = MessageDatabase(":memory:")
+
+    def mock_llm(_text: str) -> dict:
+        return {
+            "category": "Quotation received",
+            "priority": "Low",
+            "sentiment": "Positive",
+            "recommendedAction": "Send a polite acknowledgement.",
+            "details": [{"label": "Order number", "value": "10234"}],
+            "extractedEntities": {
+                "names": ["ABC Traders"],
+                "dates": [{"raw_text": "next week", "resolved_date": "2026-12-08"}],
+                "requestedActions": ["Review quotation"],
+            },
+            "missingInformation": [],
+            "suggestedReply": "Thank you for confirming receipt of the quotation.",
+            "reviewRequired": False,
+            "reviewReason": "",
+        }
+
+    app = create_app(db=db, admin_password="secret", demo_mode=False, llm_client=mock_llm)
+    client = TestClient(app)
+
+    res = client.post(
+        "/messages",
+        json={
+            "name": "Alice",
+            "email": "alice@example.com",
+            "message": "Thank you, we received your quotation for Order #10234.",
+        },
+    )
+    assert res.status_code == 201
+    created = res.json()
+    assert created["status"] == "New"
+
+    list_res = client.get("/admin/messages", headers={"x-admin-password": "secret"})
+    assert list_res.status_code == 200
+    assert list_res.json()["counts"]["new"] == 1
+
+    detail = client.get(f"/admin/messages/{created['id']}", headers={"x-admin-password": "secret"})
+    assert detail.status_code == 200
+    msg = detail.json()["message"]
+    assert msg["status"] == "New"
+    assert msg["category"] == "Quotation received"
+    assert msg["extractedEntities"]["names"] == ["ABC Traders"]
+    assert msg["extractedEntities"]["dates"][0]["resolved_date"] == "2026-12-08"
+
+    patch_res = client.patch(
+        f"/admin/messages/{created['id']}",
+        headers={"x-admin-password": "secret"},
+        json={"status": "Replied", "editedReply": "Final reply.", "actionCompleted": True},
+    )
+    assert patch_res.status_code == 200
+    updated = patch_res.json()["message"]
+    assert updated["status"] == "Replied"
+    assert updated["actionCompleted"] is True
+    assert updated["repliedAt"] != ""
+    db.close()
+
+
+def test_failed_analysis_sets_analysis_failed_and_supports_retry() -> None:
+    db = MessageDatabase(":memory:")
+    should_fail = True
+
+    def flaky_llm(_text: str) -> dict:
+        if should_fail:
+            raise RuntimeError("LLM API error (429): You have no credits remaining.")
+        return {
+            "category": "General inquiry",
+            "priority": "Low",
+            "sentiment": "Neutral",
+            "recommendedAction": "Reply with requested info.",
+            "details": [],
+            "extractedEntities": {"names": [], "dates": [], "requestedActions": []},
+            "missingInformation": [],
+            "suggestedReply": "Thank you for your message.",
+            "reviewRequired": False,
+            "reviewReason": "",
+        }
+
+    app = create_app(db=db, admin_password="secret", demo_mode=True, llm_client=flaky_llm)
+    client = TestClient(app)
+
+    res = client.post(
+        "/messages",
+        json={"name": "Bob", "email": "bob@example.com", "message": "Hello, checking on our account."},
+    )
+    assert res.status_code == 201
+    created = res.json()
+    assert created["status"] == "Analysis failed"
+
+    detail = client.get(f"/admin/messages/{created['id']}").json()["message"]
+    assert "429" in detail["errorMessage"]
+
+    should_fail = False
+    retry_res = client.post(f"/admin/messages/{created['id']}/retry")
+    assert retry_res.status_code == 200
+    retried = retry_res.json()["message"]
+    assert retried["status"] == "New"
+    assert retried["errorMessage"] == ""
+    db.close()
+
+
+def test_empty_and_too_long_message_rejected() -> None:
+    db = MessageDatabase(":memory:")
+    app = create_app(db=db, admin_password="secret", max_message_length=100)
+    client = TestClient(app)
+
+    res_empty = client.post(
+        "/messages",
+        json={"name": "Alice", "email": "alice@example.com", "message": "   "},
+    )
+    assert res_empty.status_code == 400
+
+    res_long = client.post(
+        "/messages",
+        json={"name": "Alice", "email": "alice@example.com", "message": "a" * 120},
+    )
+    assert res_long.status_code == 400
+    db.close()
+
+
+def test_auth_required_when_demo_mode_false() -> None:
+    db = MessageDatabase(":memory:")
+    msg = db.create_message("Bob", "bob@example.com", "Hello there.")
+    app = create_app(db=db, admin_password="secret", demo_mode=False)
+    client = TestClient(app)
+
+    cfg = client.get("/config")
+    assert cfg.status_code == 200
+    assert cfg.json() == {"demoMode": False}
+
+    assert client.get("/admin/messages").status_code == 401
+    assert client.get(f"/admin/messages/{msg['id']}").status_code == 401
+    assert client.patch(f"/admin/messages/{msg['id']}", json={"status": "Replied"}).status_code == 401
+    db.close()
+
+
+def test_demo_mode_true_allows_admin_routes_without_auth() -> None:
+    db = MessageDatabase(":memory:")
+    msg = db.create_message("Bob", "bob@example.com", "Hello there.")
+    app = create_app(db=db, admin_password="secret", demo_mode=True)
+    client = TestClient(app)
+
+    cfg = client.get("/config")
+    assert cfg.status_code == 200
+    assert cfg.json() == {"demoMode": True}
+
+    assert client.get("/admin/messages").status_code == 200
+    assert client.get(f"/admin/messages/{msg['id']}").status_code == 200
+    patch_res = client.patch(f"/admin/messages/{msg['id']}", json={"status": "Replied"})
+    assert patch_res.status_code == 200
+    assert patch_res.json()["message"]["status"] == "Replied"
+    db.close()
+
+
+def test_sorting_high_priority_and_review_required_first() -> None:
+    db = MessageDatabase(":memory:")
+    m1 = db.create_message("LowUser", "a@b.com", "Low priority note.")
+    db.update_analysis_success(
+        m1["id"],
+        {
+            "category": "General inquiry",
+            "priority": "Low",
+            "sentiment": "Neutral",
+            "recommendedAction": "Reply later.",
+            "details": [],
+            "suggestedReply": "Thanks.",
+            "reviewRequired": False,
+            "reviewReason": "",
+        },
+    )
+
+    m2 = db.create_message("MedReview", "b@b.com", "Medium review note.")
+    db.update_analysis_success(
+        m2["id"],
+        {
+            "category": "Unclear",
+            "priority": "Medium",
+            "sentiment": "Neutral",
+            "recommendedAction": "Clarify.",
+            "details": [],
+            "suggestedReply": "Could you clarify?",
+            "reviewRequired": True,
+            "reviewReason": "Unclear request.",
+        },
+    )
+
+    m3 = db.create_message("HighUser", "c@b.com", "Urgent outage.")
+    db.update_analysis_success(
+        m3["id"],
+        {
+            "category": "Urgent escalation",
+            "priority": "High",
+            "sentiment": "Negative",
+            "recommendedAction": "Escalate.",
+            "details": [],
+            "suggestedReply": "We are investigating.",
+            "reviewRequired": True,
+            "reviewReason": "Urgent disruption.",
+        },
+    )
+
+    rows = db.list_messages("all")
+    assert [r["name"] for r in rows] == ["HighUser", "MedReview", "LowUser"]
+    db.close()
+
+
+def test_retry_on_failure_marks_review_required() -> None:
+    db = MessageDatabase(":memory:")
+    attempts = 0
+
+    def failing_llm(_text: str) -> dict:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("Upstream timeout")
+
+    msg = db.create_message("Dana", "dana@example.com", "Need help with order.")
+    result = analyze_with_retry(
+        msg["id"],
+        msg["message"],
+        db,
+        llm_client=failing_llm,
+        max_retries=3,
+        retry_delay_seconds=0.0,
+    )
+    assert attempts == 3
+    assert result is not None
+    assert result["retryCount"] == 3
+    assert result["reviewRequired"] is True
+    assert result["status"] == "Analysis failed"
+    db.close()
+
+
+def test_invalid_llm_output_rejected() -> None:
+    with pytest.raises(ValueError, match="Invalid category"):
+        validate_analysis(
+            {
+                "category": "InvalidCategory",
+                "priority": "Low",
+                "sentiment": "Neutral",
+                "recommendedAction": "Reply.",
+                "details": [],
+                "suggestedReply": "Thanks.",
+                "reviewRequired": False,
+                "reviewReason": "",
+            }
+        )
+
+    with pytest.raises(ValueError, match="Invalid priority"):
+        analyze_with_llm(
+            "Hello",
+            llm_client=lambda _t: {"category": "General inquiry", "priority": "InvalidPriority"},
+        )
