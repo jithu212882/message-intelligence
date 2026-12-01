@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Message Intelligence</title>
+  <link rel="stylesheet" href="styles.css?v=2">
+</head>
+<body>
+  <div id="page-container" class="container">
+    <header class="page-header">
+      <h1>Message Intelligence</h1>
+    </header>
+
+    <main id="workspace-layout" class="single-layout">
+      <section class="sender-panel" aria-labelledby="sender-heading">
+        <h2 id="sender-heading" class="panel-heading">Send a message</h2>
+
+        <form id="contact-form" class="input-section" novalidate>
+          <div class="field-group">
+            <label for="sender-name" class="field-label-strong">Name</label>
+            <input
+              type="text"
+              id="sender-name"
+              name="name"
+              class="text-input"
+              autocomplete="name"
+              required
+            >
+          </div>
+
+          <div class="field-group">
+            <label for="sender-email" class="field-label-strong">Email</label>
+            <input
+              type="email"
+              id="sender-email"
+              name="email"
+              class="text-input"
+              autocomplete="email"
+              required
+            >
+          </div>
+
+          <div class="field-group">
+            <label for="message-input" class="field-label-strong">Message</label>
+            <textarea
+              id="message-input"
+              name="message"
+              class="message-textarea"
+              placeholder="Write your business message here"
+              rows="7"
+              required
+            ></textarea>
+          </div>
+
+          <div class="action-row">
+            <button type="submit" id="send-btn" class="btn btn-primary">Send message</button>
+            <span id="sending-text" class="loading-text" role="status" aria-live="polite" hidden>Analyzing…</span>
+          </div>
+
+          <p id="error-message" class="error-message" role="alert" hidden></p>
+          <p id="sent-confirmation" class="confirmation-message" role="status" aria-live="polite" hidden>Your message has been sent.</p>
+        </form>
+      </section>
+
+      <section id="admin-panel" class="admin-panel" aria-labelledby="admin-heading" hidden>
+        <h2 id="admin-heading" class="panel-heading">Admin inbox</h2>
+
+        <div class="toolbar-row">
+          <div class="filter-group" role="group" aria-label="Filter messages">
+            <button type="button" class="btn btn-filter is-active" data-filter="all">All (0)</button>
+            <button type="button" class="btn btn-filter" data-filter="new">New (0)</button>
+            <button type="button" class="btn btn-filter" data-filter="review_required">Review required (0)</button>
+            <button type="button" class="btn btn-filter" data-filter="replied">Replied (0)</button>
+          </div>
+          <span id="refresh-status" class="loading-text" aria-live="polite"></span>
+        </div>
+
+        <p id="list-error" class="error-message" role="alert" hidden></p>
+
+        <div id="empty-list" class="empty-state" hidden>
+          <p>No messages found.</p>
+        </div>
+
+        <div class="table-wrap" id="table-wrap" hidden>
+          <table class="inbox-table">
+            <thead>
+              <tr>
+                <th scope="col">Received</th>
+                <th scope="col">Sender</th>
+                <th scope="col">Category</th>
+                <th scope="col">Priority</th>
+                <th scope="col">Status</th>
+              </tr>
+            </thead>
+            <tbody id="messages-tbody"></tbody>
+          </table>
+        </div>
+
+        <section id="detail-section" class="detail-lower" aria-labelledby="detail-heading" hidden>
+          <h3 id="detail-heading" class="section-heading">Message report</h3>
+
+          <div id="detail-failed-banner" class="error-banner" hidden>
+            <p class="review-heading">Analysis failed</p>
+            <p id="detail-failed-text" class="body-text"></p>
+            <div class="action-row">
+              <button type="button" id="retry-btn" class="btn btn-secondary">Retry analysis</button>
+            </div>
+          </div>
+
+          <div class="bordered-box">
+            <div class="detail-header-grid">
+              <div>
+                <span class="field-label">Sender</span>
+                <p id="detail-sender" class="body-text"></p>
+              </div>
+              <div>
+                <span class="field-label">Received</span>
+                <p id="detail-time" class="body-text"></p>
+              </div>
+              <div>
+                <span class="field-label">Status</span>
+                <span id="detail-status" class="tag"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="bordered-box">
+            <h4 class="section-heading">Original message</h4>
+            <p id="detail-original" class="body-text pre-wrap"></p>
+          </div>
+
+          <div class="meta-group">
+            <div class="meta-item">
+              <span class="field-label">Category</span>
+              <span id="detail-category" class="tag"></span>
+            </div>
+            <div class="meta-item">
+              <span class="field-label">Priority</span>
+              <span id="detail-priority" class="tag"></span>
+            </div>
+            <div class="meta-item">
+              <span class="field-label">Customer sentiment</span>
+              <span id="detail-sentiment" class="tag"></span>
+            </div>
+          </div>
+
+          <div id="detail-review-box" class="review-alert-box" hidden>
+            <h4 class="review-heading">Human review required</h4>
+            <p id="detail-review-reason" class="body-text"></p>
+            <ul id="detail-missing-list" class="missing-list" hidden></ul>
+          </div>
+
+          <div class="bordered-box">
+            <div class="action-header-row">
+              <h4 class="section-heading">Recommended action</h4>
+              <button type="button" id="action-complete-btn" class="btn btn-secondary btn-compact">Mark action complete</button>
+            </div>
+            <p id="detail-action" class="body-text"></p>
+          </div>
+
+          <div class="bordered-box" id="detail-entities-box">
+            <h4 class="section-heading">Extracted details</h4>
+            <dl id="detail-entities-list" class="details-list"></dl>
+          </div>
+
+          <div class="reply-section">
+            <label for="detail-reply" class="section-heading">Suggested reply</label>
+            <textarea id="detail-reply" class="reply-textarea" rows="5"></textarea>
+            <div class="action-row">
+              <button type="button" id="copy-reply-btn" class="btn btn-secondary">Copy reply</button>
+              <button type="button" id="mark-replied-btn" class="btn btn-primary">Approve &amp; send reply</button>
+              <span id="detail-save-status" class="loading-text" aria-live="polite"></span>
+            </div>
+            <p id="detail-error" class="error-message" role="alert" hidden></p>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script src="app.js?v=2"></script>
+</body>
+</html>
