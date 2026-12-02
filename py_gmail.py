@@ -9,6 +9,8 @@ from email.message import EmailMessage
 from email.utils import parseaddr, parsedate_to_datetime
 from typing import Any, Callable, Optional
 
+import httpx
+
 from py_config import settings
 from py_db import MessageDatabase
 from py_llm import analyze_message_sync
@@ -142,27 +144,61 @@ def sync_gmail_inbox(
 def send_gmail_reply(
     to_email: str,
     subject: str,
-    reply_body: str,
+    reply_body: Optional[str] = None,
     in_reply_to: Optional[str] = None,
+    body_text: Optional[str] = None,
 ) -> None:
+    text = reply_body if reply_body is not None else (body_text or "")
+    clean_subject = (subject or "").strip()
+    if clean_subject and not clean_subject.lower().startswith("re:"):
+        formatted_subject = f"Re: {clean_subject}"
+    else:
+        formatted_subject = clean_subject or "Re: Your message"
+
+    if settings.resend_configured:
+        from_addr = settings.resend_from_email or "Message Intelligence <onboarding@resend.dev>"
+        payload: dict[str, Any] = {
+            "from": from_addr,
+            "to": [to_email],
+            "subject": formatted_subject,
+            "text": text,
+        }
+        if settings.gmail_user:
+            payload["reply_to"] = settings.gmail_user
+        if in_reply_to:
+            payload["headers"] = {
+                "In-Reply-To": in_reply_to,
+                "References": in_reply_to,
+            }
+        resp = httpx.post(
+            "https://api.resend.com/emails",
+            headers={
+                "Authorization": f"Bearer {settings.resend_api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=20.0,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Resend API error ({resp.status_code}): {resp.text[:200]}")
+        logger.info("Reply sent via Resend HTTPS API to %s", to_email)
+        return
+
     if not settings.gmail_configured:
-        raise RuntimeError("GMAIL_APP_PASSWORD is not configured.")
+        raise RuntimeError("Neither RESEND_API_KEY nor GMAIL_APP_PASSWORD is configured.")
 
     msg = EmailMessage()
     msg["From"] = settings.gmail_user
     msg["To"] = to_email
-    clean_subject = (subject or "").strip()
-    if clean_subject and not clean_subject.lower().startswith("re:"):
-        msg["Subject"] = f"Re: {clean_subject}"
-    else:
-        msg["Subject"] = clean_subject or "Re: Your message"
+    msg["Subject"] = formatted_subject
 
     if in_reply_to:
         msg["In-Reply-To"] = in_reply_to
         msg["References"] = in_reply_to
 
-    msg.set_content(reply_body)
+    msg.set_content(text)
 
     with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
         smtp.login(settings.gmail_user, settings.gmail_app_password)
         smtp.send_message(msg)
+    logger.info("Reply sent via Gmail SMTP to %s", to_email)

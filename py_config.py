@@ -22,7 +22,7 @@ def _parse_csv_env(name: str, default: str) -> tuple[str, ...]:
 @dataclass(frozen=True)
 class Settings:
     port: int = int(_clean_env("PORT", "3000") or "3000")
-    admin_password: str = _clean_env("ADMIN_PASSWORD", "admin123")
+    admin_password: str = _clean_env("ADMIN_PASSWORD", "")
     demo_mode: bool = _clean_env("DEMO_MODE", "false").lower() == "true"
     llm_provider: str = _clean_env("LLM_PROVIDER", "gemini").lower()
     llm_model: str = _clean_env("GEMINI_MODEL") or _clean_env("LLM_MODEL") or "gemini-3.5-flash-lite"
@@ -36,12 +36,20 @@ class Settings:
         or _clean_env("LLM_API_KEY")
     )
     groq_api_key: str = _clean_env("GROQ_API_KEY")
+    database_url: str = _clean_env("DATABASE_URL", "")
     db_path: str = _clean_env("DB_PATH", str(BASE_DIR / "data" / "messages.db"))
     max_message_length: int = 5000
     gmail_user: str = _clean_env("GMAIL_USER", "artificialintelligenceppt@gmail.com")
     gmail_app_password: str = _clean_env("GMAIL_APP_PASSWORD", "").replace(" ", "")
     gmail_poll_seconds: int = max(3, int(_clean_env("GMAIL_POLL_SECONDS", "10") or "10"))
     gmail_auto_sync: bool = _clean_env("GMAIL_AUTO_SYNC", "true").lower() == "true"
+    resend_api_key: str = _clean_env("RESEND_API_KEY", "")
+    resend_from_email: str = _clean_env("RESEND_FROM_EMAIL", "")
+
+    @property
+    def resend_configured(self) -> bool:
+        key = self.resend_api_key
+        return bool(key and not key.startswith("<") and "PASTE_" not in key.upper())
 
     @property
     def gmail_configured(self) -> bool:

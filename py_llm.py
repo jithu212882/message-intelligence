@@ -190,6 +190,8 @@ def _build_gemini_model_chain(primary_model: str) -> list[str]:
 
 
 def _is_retryable_model_error(exc: Exception) -> bool:
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return True
     msg = str(exc).upper()
     return any(
         token in msg
@@ -201,38 +203,45 @@ def _is_retryable_model_error(exc: Exception) -> bool:
             "404",
             "NOT_FOUND",
             "NOT FOUND",
+            "TIMEOUT",
+            "TIMED OUT",
         )
     )
 
 
 def _call_groq(message_text: str, api_key: str, received_at: str) -> dict[str, Any]:
     for groq_model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
-        resp = httpx.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            json={
-                "model": groq_model,
-                "temperature": 0.1,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": SYSTEM_PROMPT + "\n\nReturn ONLY a valid JSON object matching the schema.",
-                    },
-                    {"role": "user", "content": f"Received At: {received_at}\nMessage:\n{message_text}"},
-                ],
-            },
-            timeout=30.0,
-        )
+        try:
+            resp = httpx.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                },
+                json={
+                    "model": groq_model,
+                    "temperature": 0.1,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": SYSTEM_PROMPT + "\n\nReturn ONLY a valid JSON object matching the schema.",
+                        },
+                        {"role": "user", "content": f"Received At: {received_at}\nMessage:\n{message_text}"},
+                    ],
+                },
+                timeout=30.0,
+            )
+        except httpx.TimeoutException as exc:
+            logger.warning("Groq model %s timed out (%s); trying next.", groq_model, exc)
+            continue
         if resp.status_code in (429, 503, 404):
             logger.warning("Groq model %s returned %s; trying next.", groq_model, resp.status_code)
             continue
         if resp.status_code >= 400:
             raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text[:200]}")
         data = resp.json()
+        logger.info("Analysis succeeded using Groq fallback model: %s", groq_model)
         return json.loads(data["choices"][0]["message"]["content"])
     raise RuntimeError("All Groq fallback models failed.")
 
@@ -247,6 +256,7 @@ def _call_gemini(message_text: str, api_key: str, model: str, received_at: str) 
 
     last_exc: Optional[Exception] = None
     response = None
+    succeeded_model: Optional[str] = None
     for candidate_model in models_to_try:
         try:
             if candidate_model.startswith("gemma"):
@@ -271,6 +281,7 @@ def _call_gemini(message_text: str, api_key: str, model: str, received_at: str) 
                         temperature=0.1,
                     ),
                 )
+            succeeded_model = candidate_model
             break
         except Exception as exc:
             last_exc = exc
@@ -286,6 +297,8 @@ def _call_gemini(message_text: str, api_key: str, model: str, received_at: str) 
         if last_exc is not None:
             raise last_exc
         raise RuntimeError("No Gemini model succeeded.")
+
+    logger.info("Analysis succeeded using Gemini model: %s", succeeded_model)
 
     text = getattr(response, "text", None)
     if not text:
