@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Message Intelligence — Admin</title>
-  <link rel="stylesheet" href="styles.css?v=2">
+  <link rel="stylesheet" href="styles.css?v=3">
 </head>
 <body>
   <div class="container">
@@ -39,12 +39,15 @@
         <div id="list-view">
           <div class="toolbar-row">
             <div class="filter-group" role="group" aria-label="Filter messages">
-              <button type="button" class="btn btn-filter is-active" data-filter="all">All</button>
-              <button type="button" class="btn btn-filter" data-filter="new">New</button>
-              <button type="button" class="btn btn-filter" data-filter="review_required">Review required</button>
-              <button type="button" class="btn btn-filter" data-filter="replied">Replied</button>
+              <button type="button" class="btn btn-filter is-active" data-filter="all">All (0)</button>
+              <button type="button" class="btn btn-filter" data-filter="new">New (0)</button>
+              <button type="button" class="btn btn-filter" data-filter="review_required">Review required (0)</button>
+              <button type="button" class="btn btn-filter" data-filter="replied">Replied (0)</button>
             </div>
-            <span id="refresh-status" class="loading-text" aria-live="polite"></span>
+            <div class="toolbar-actions">
+              <button type="button" id="sync-gmail-btn" class="btn btn-secondary btn-compact">Sync Gmail</button>
+              <span id="refresh-status" class="loading-text" aria-live="polite"></span>
+            </div>
           </div>
 
           <p id="list-error" class="error-message" role="alert" hidden></p>
@@ -72,6 +75,14 @@
         <div id="detail-view" hidden>
           <div class="detail-top-bar">
             <button type="button" id="back-btn" class="btn btn-secondary">Back to inbox</button>
+          </div>
+
+          <div id="detail-failed-banner" class="error-banner" hidden>
+            <p class="review-heading">Analysis failed</p>
+            <p id="detail-failed-text" class="body-text"></p>
+            <div class="action-row">
+              <button type="button" id="retry-btn" class="btn btn-secondary">Retry analysis</button>
+            </div>
           </div>
 
           <div class="bordered-box">
@@ -125,10 +136,11 @@
 
           <div class="reply-section">
             <label for="detail-reply" class="section-heading">Suggested reply</label>
-            <textarea id="detail-reply" class="reply-textarea" rows="6"></textarea>
+            <div id="reply-options-bar" class="reply-options-bar" role="group" aria-label="Reply options"></div>
+            <textarea id="detail-reply" class="reply-textarea" rows="6" placeholder="Select an option above or write a custom reply here"></textarea>
             <div class="action-row">
               <button type="button" id="copy-reply-btn" class="btn btn-secondary">Copy reply</button>
-              <button type="button" id="mark-replied-btn" class="btn btn-primary">Mark as replied</button>
+              <button type="button" id="mark-replied-btn" class="btn btn-primary">Send reply</button>
               <span id="detail-save-status" class="loading-text" aria-live="polite"></span>
             </div>
             <p id="detail-error" class="error-message" role="alert" hidden></p>
@@ -138,6 +150,6 @@
     </main>
   </div>
 
-  <script src="admin.js?v=2"></script>
+  <script src="admin.js?v=6"></script>
 </body>
 </html>
