@@ -74,6 +74,15 @@ class MessageDatabase:
     def _init_schema(self) -> None:
         with self._lock:
             if self._is_postgres:
+                try:
+                    self._execute("SET lock_timeout = '5s'")
+                    self._execute("SET statement_timeout = '60s'")
+                except Exception:
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
+
                 self._execute(
                     """
                     CREATE TABLE IF NOT EXISTS messages (
@@ -105,6 +114,21 @@ class MessageDatabase:
                     )
                     """
                 )
+                self._conn.commit()
+
+                existing_cols: set[str] = set()
+                try:
+                    col_rows = self._execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = 'messages'"
+                    ).fetchall()
+                    existing_cols = {r["column_name"] for r in col_rows}
+                except Exception:
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
+
                 migrations = {
                     "extracted_entities_json": "TEXT",
                     "missing_information_json": "TEXT",
@@ -117,12 +141,38 @@ class MessageDatabase:
                     "subject": "TEXT",
                 }
                 for col_name, col_type in migrations.items():
-                    self._execute(f"ALTER TABLE messages ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
-                self._execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_email_message_id "
-                    "ON messages (email_message_id) WHERE email_message_id IS NOT NULL"
-                )
-                self._conn.commit()
+                    if existing_cols and col_name in existing_cols:
+                        continue
+                    try:
+                        self._execute(f"ALTER TABLE messages ADD COLUMN IF NOT EXISTS {col_name} {col_type}")
+                        self._conn.commit()
+                    except Exception:
+                        try:
+                            self._conn.rollback()
+                        except Exception:
+                            pass
+
+                try:
+                    self._execute(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_email_message_id "
+                        "ON messages (email_message_id) WHERE email_message_id IS NOT NULL"
+                    )
+                    self._conn.commit()
+                except Exception:
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
+
+                try:
+                    self._execute("SET lock_timeout = DEFAULT")
+                    self._execute("SET statement_timeout = DEFAULT")
+                    self._conn.commit()
+                except Exception:
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
             else:
                 self._conn.execute(
                     """
