@@ -4,9 +4,12 @@ import json
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 
 import httpx
+from google import genai
+from google.genai import types
+from pydantic import BaseModel
 
 from py_config import settings
 from py_db import MessageDatabase
@@ -24,9 +27,11 @@ SYSTEM_PROMPT = "\n".join(
         '2. Use human-readable labels in details such as "Date", "Name", "Order number", "Invoice number", "Amount", "Product", "Company".',
         '3. Populate extractedEntities with: names (people/companies explicitly mentioned), dates (each with raw_text and resolved_date in YYYY-MM-DD if calculable from receivedAt, else null), and requestedActions.',
         "4. Set reviewRequired = true for: unclear or incomplete messages, complaints, legal threats, payment disputes, refund or cancellation requests, and urgent disruptions.",
-        "5. Populate missingInformation when details are missing or ambiguous.",
-        '6. For unclear messages (category "Unclear"), suggestedReply must politely ask for clarification and must NOT promise a specific follow-up action.',
-        "7. Keep recommendedAction and suggestedReply in plain, professional business language with no technical or AI terminology.",
+        '5. Urgency rules: Phrases such as "as soon as possible", "ASAP", "urgent", "immediately", "by today", or "EOD" MUST be classified as High priority.',
+        "6. Populate missingInformation when details are missing or ambiguous.",
+        '7. For unclear messages (category "Unclear"), suggestedReply and suggestedReplies must stay grounded in the message wording and politely ask a targeted clarifying question without promising unverified dates or actions.',
+        "8. ALWAYS populate suggestedReplies with 3 to 4 distinct, message-specific reply options referencing the sender's topic, product/quotation, or timeline (never generic boilerplate): Option 1 = warm acknowledgment referencing exact details; Option 2 = proactive next-step confirmation; Option 3 = targeted clarifying question; Option 4 = brief executive one-liner.",
+        "9. Keep recommendedAction, suggestedReply, and suggestedReplies in plain, professional business language with no technical or AI terminology.",
     ]
 )
 
@@ -42,6 +47,7 @@ JSON_SCHEMA = {
         "extractedEntities",
         "missingInformation",
         "suggestedReply",
+        "suggestedReplies",
         "reviewRequired",
         "reviewReason",
     ],
@@ -85,6 +91,7 @@ JSON_SCHEMA = {
         },
         "missingInformation": {"type": "array", "items": {"type": "string"}},
         "suggestedReply": {"type": "string"},
+        "suggestedReplies": {"type": "array", "items": {"type": "string"}},
         "reviewRequired": {"type": "boolean"},
         "reviewReason": {"type": "string"},
     },
@@ -132,73 +139,163 @@ def _call_openai(message_text: str, api_key: str, model: str, received_at: str) 
     return json.loads(content)
 
 
-def _call_gemini(message_text: str, api_key: str, model: str, received_at: str) -> dict[str, Any]:
-    if not api_key or api_key == "your_api_key_here":
-        raise RuntimeError("LLM_API_KEY is not configured")
+class _DetailItem(BaseModel):
+    label: str
+    value: str
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    resp = httpx.post(
-        url,
-        headers={"Content-Type": "application/json"},
-        json={
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [{"role": "user", "parts": [{"text": f"Received At: {received_at}\nMessage:\n{message_text}"}]}],
-            "generationConfig": {
-                "temperature": 0,
-                "responseMimeType": "application/json",
-                "responseSchema": {
-                    "type": "OBJECT",
-                    "required": JSON_SCHEMA["required"],
-                    "properties": {
-                        "category": {"type": "STRING", "enum": CATEGORIES},
-                        "priority": {"type": "STRING", "enum": PRIORITIES},
-                        "sentiment": {"type": "STRING", "enum": SENTIMENTS},
-                        "recommendedAction": {"type": "STRING"},
-                        "details": {
-                            "type": "ARRAY",
-                            "items": {
-                                "type": "OBJECT",
-                                "required": ["label", "value"],
-                                "properties": {
-                                    "label": {"type": "STRING"},
-                                    "value": {"type": "STRING"},
-                                },
-                            },
-                        },
-                        "extractedEntities": {
-                            "type": "OBJECT",
-                            "required": ["names", "dates", "requestedActions"],
-                            "properties": {
-                                "names": {"type": "ARRAY", "items": {"type": "STRING"}},
-                                "dates": {
-                                    "type": "ARRAY",
-                                    "items": {
-                                        "type": "OBJECT",
-                                        "required": ["raw_text", "resolved_date"],
-                                        "properties": {
-                                            "raw_text": {"type": "STRING"},
-                                            "resolved_date": {"type": "STRING", "nullable": True},
-                                        },
-                                    },
-                                },
-                                "requestedActions": {"type": "ARRAY", "items": {"type": "STRING"}},
-                            },
-                        },
-                        "missingInformation": {"type": "ARRAY", "items": {"type": "STRING"}},
-                        "suggestedReply": {"type": "STRING"},
-                        "reviewRequired": {"type": "BOOLEAN"},
-                        "reviewReason": {"type": "STRING"},
-                    },
-                },
-            },
-        },
-        timeout=30.0,
+
+class _DateItem(BaseModel):
+    raw_text: str
+    resolved_date: Optional[str] = None
+
+
+class _ExtractedEntities(BaseModel):
+    names: list[str]
+    dates: list[_DateItem]
+    requestedActions: list[str]
+
+
+class _GeminiAnalysisSchema(BaseModel):
+    category: Literal[
+        "Quotation received",
+        "Request for quotation",
+        "Support request",
+        "Complaint",
+        "Meeting request",
+        "Order update",
+        "Payment follow-up",
+        "Urgent escalation",
+        "General inquiry",
+        "Unclear",
+    ]
+    priority: Literal["Low", "Medium", "High"]
+    sentiment: Literal["Positive", "Neutral", "Negative"]
+    recommendedAction: str
+    details: list[_DetailItem]
+    extractedEntities: _ExtractedEntities
+    missingInformation: list[str]
+    suggestedReply: str
+    suggestedReplies: list[str]
+    reviewRequired: bool
+    reviewReason: str
+
+
+def _build_gemini_model_chain(primary_model: str) -> list[str]:
+    chain: list[str] = []
+    for candidate in (primary_model, *settings.gemini_fallback_models):
+        name = (candidate or "").strip()
+        if name and name not in chain:
+            chain.append(name)
+    return chain
+
+
+def _is_retryable_model_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    return any(
+        token in msg
+        for token in (
+            "503",
+            "UNAVAILABLE",
+            "429",
+            "RESOURCE_EXHAUSTED",
+            "404",
+            "NOT_FOUND",
+            "NOT FOUND",
+        )
     )
-    if resp.status_code >= 400:
-        raise RuntimeError(f"LLM API error ({resp.status_code}): {resp.text[:200]}")
-    data = resp.json()
-    text = data["candidates"][0]["content"]["parts"][0]["text"]
-    return json.loads(text)
+
+
+def _call_groq(message_text: str, api_key: str, received_at: str) -> dict[str, Any]:
+    for groq_model in ("llama-3.3-70b-versatile", "llama-3.1-8b-instant"):
+        resp = httpx.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            json={
+                "model": groq_model,
+                "temperature": 0.1,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": SYSTEM_PROMPT + "\n\nReturn ONLY a valid JSON object matching the schema.",
+                    },
+                    {"role": "user", "content": f"Received At: {received_at}\nMessage:\n{message_text}"},
+                ],
+            },
+            timeout=30.0,
+        )
+        if resp.status_code in (429, 503, 404):
+            logger.warning("Groq model %s returned %s; trying next.", groq_model, resp.status_code)
+            continue
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Groq API error ({resp.status_code}): {resp.text[:200]}")
+        data = resp.json()
+        return json.loads(data["choices"][0]["message"]["content"])
+    raise RuntimeError("All Groq fallback models failed.")
+
+
+def _call_gemini(message_text: str, api_key: str, model: str, received_at: str) -> dict[str, Any]:
+    cleaned_key = (api_key or "").strip().strip('"').strip("'").strip()
+    if not cleaned_key or cleaned_key == "your_gemini_api_key_here" or cleaned_key == "your_api_key_here":
+        raise RuntimeError("GEMINI_API_KEY is not configured")
+
+    client = genai.Client(api_key=cleaned_key)
+    models_to_try = _build_gemini_model_chain(model)
+
+    last_exc: Optional[Exception] = None
+    response = None
+    for candidate_model in models_to_try:
+        try:
+            if candidate_model.startswith("gemma"):
+                prompt_text = (
+                    f"{SYSTEM_PROMPT}\n\n"
+                    f"Return ONLY valid JSON with keys: {', '.join(JSON_SCHEMA['required'])}.\n"
+                    f"Received At: {received_at}\nMessage:\n{message_text}"
+                )
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=prompt_text,
+                    config=types.GenerateContentConfig(temperature=0.1),
+                )
+            else:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=f"Received At: {received_at}\nMessage:\n{message_text}",
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        response_mime_type="application/json",
+                        response_schema=_GeminiAnalysisSchema,
+                        temperature=0.1,
+                    ),
+                )
+            break
+        except Exception as exc:
+            last_exc = exc
+            if _is_retryable_model_error(exc):
+                logger.warning("Model %s failed (%s); trying next fallback model.", candidate_model, str(exc)[:120])
+                continue
+            raise
+
+    if response is None:
+        if settings.groq_api_key:
+            logger.warning("All Gemini models failed; falling back to Groq.")
+            return _call_groq(message_text, settings.groq_api_key, received_at)
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No Gemini model succeeded.")
+
+    text = getattr(response, "text", None)
+    if not text:
+        raise RuntimeError("Gemini returned an empty response")
+    cleaned_text = text.strip()
+    if cleaned_text.startswith("```"):
+        cleaned_text = cleaned_text.strip("`")
+        if cleaned_text.startswith("json"):
+            cleaned_text = cleaned_text[4:].strip()
+    return json.loads(cleaned_text)
 
 
 def analyze_with_llm(
@@ -220,7 +317,7 @@ def analyze_with_llm(
         chosen_provider = (provider or settings.llm_provider or "openai").lower()
         chosen_key = api_key if api_key is not None else settings.llm_api_key
         if chosen_provider == "gemini":
-            chosen_model = model or settings.llm_model or "gemini-2.0-flash"
+            chosen_model = model or settings.llm_model or "gemini-3.5-flash-lite"
             parsed = _call_gemini(message_text, chosen_key, chosen_model, ts)
         else:
             chosen_model = model or settings.llm_model or "gpt-4o-mini"
@@ -236,6 +333,7 @@ def analyze_message_sync(
     llm_client: Optional[Callable[[str], dict[str, Any]]] = None,
     received_at: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
+    """Run immediate analysis on a stored message; mark Analysis failed on error."""
     try:
         analysis = analyze_with_llm(message_text, llm_client=llm_client, received_at=received_at)
         return db.update_analysis_success(msg_id, analysis)
