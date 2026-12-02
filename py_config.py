@@ -41,10 +41,17 @@ class Settings:
     max_message_length: int = 5000
     gmail_user: str = _clean_env("GMAIL_USER", "artificialintelligenceppt@gmail.com")
     gmail_app_password: str = _clean_env("GMAIL_APP_PASSWORD", "").replace(" ", "")
+    gmail_client_id: str = _clean_env("GMAIL_CLIENT_ID", "")
+    gmail_client_secret: str = _clean_env("GMAIL_CLIENT_SECRET", "")
+    gmail_refresh_token: str = _clean_env("GMAIL_REFRESH_TOKEN", "")
     gmail_poll_seconds: int = max(3, int(_clean_env("GMAIL_POLL_SECONDS", "10") or "10"))
     gmail_auto_sync: bool = _clean_env("GMAIL_AUTO_SYNC", "true").lower() == "true"
     resend_api_key: str = _clean_env("RESEND_API_KEY", "")
     resend_from_email: str = _clean_env("RESEND_FROM_EMAIL", "")
+
+    @property
+    def gmail_oauth_configured(self) -> bool:
+        return bool(self.gmail_client_id and self.gmail_client_secret and self.gmail_refresh_token)
 
     @property
     def resend_configured(self) -> bool:

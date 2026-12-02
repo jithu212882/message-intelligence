@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import email
 import imaplib
 import logging
@@ -154,6 +155,47 @@ def send_gmail_reply(
         formatted_subject = f"Re: {clean_subject}"
     else:
         formatted_subject = clean_subject or "Re: Your message"
+
+    if settings.gmail_oauth_configured:
+        token_resp = httpx.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "client_id": settings.gmail_client_id,
+                "client_secret": settings.gmail_client_secret,
+                "refresh_token": settings.gmail_refresh_token,
+                "grant_type": "refresh_token",
+            },
+            timeout=20.0,
+        )
+        if token_resp.status_code >= 400:
+            raise RuntimeError(f"Gmail OAuth token error ({token_resp.status_code}): {token_resp.text[:200]}")
+        access_token = token_resp.json().get("access_token", "")
+        if not access_token:
+            raise RuntimeError("Gmail OAuth token response did not include access_token.")
+
+        msg = EmailMessage()
+        msg["From"] = settings.gmail_user
+        msg["To"] = to_email
+        msg["Subject"] = formatted_subject
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+            msg["References"] = in_reply_to
+        msg.set_content(text)
+
+        raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+        send_resp = httpx.post(
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages/send",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json={"raw": raw_b64},
+            timeout=20.0,
+        )
+        if send_resp.status_code >= 400:
+            raise RuntimeError(f"Gmail REST API send error ({send_resp.status_code}): {send_resp.text[:200]}")
+        logger.info("Reply sent via Gmail REST API (HTTPS) to %s", to_email)
+        return
 
     if settings.resend_configured:
         from_addr = settings.resend_from_email or "Message Intelligence <onboarding@resend.dev>"
