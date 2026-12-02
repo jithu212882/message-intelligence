@@ -30,7 +30,7 @@ def test_valid_message_immediate_analysis_and_entities() -> None:
             "reviewReason": "",
         }
 
-    app = create_app(db=db, admin_password="secret", demo_mode=False, llm_client=mock_llm)
+    app = create_app(db=db, admin_password="secret", demo_mode=False, llm_client=mock_llm, enable_gmail_poller=False)
     client = TestClient(app)
 
     res = client.post(
@@ -90,7 +90,7 @@ def test_failed_analysis_sets_analysis_failed_and_supports_retry() -> None:
             "reviewReason": "",
         }
 
-    app = create_app(db=db, admin_password="secret", demo_mode=True, llm_client=flaky_llm)
+    app = create_app(db=db, admin_password="secret", demo_mode=True, llm_client=flaky_llm, enable_gmail_poller=False)
     client = TestClient(app)
 
     res = client.post(
@@ -115,7 +115,7 @@ def test_failed_analysis_sets_analysis_failed_and_supports_retry() -> None:
 
 def test_empty_and_too_long_message_rejected() -> None:
     db = MessageDatabase(":memory:")
-    app = create_app(db=db, admin_password="secret", max_message_length=100)
+    app = create_app(db=db, admin_password="secret", max_message_length=100, enable_gmail_poller=False)
     client = TestClient(app)
 
     res_empty = client.post(
@@ -135,7 +135,7 @@ def test_empty_and_too_long_message_rejected() -> None:
 def test_auth_required_when_demo_mode_false() -> None:
     db = MessageDatabase(":memory:")
     msg = db.create_message("Bob", "bob@example.com", "Hello there.")
-    app = create_app(db=db, admin_password="secret", demo_mode=False)
+    app = create_app(db=db, admin_password="secret", demo_mode=False, enable_gmail_poller=False)
     client = TestClient(app)
 
     cfg = client.get("/config")
@@ -151,7 +151,7 @@ def test_auth_required_when_demo_mode_false() -> None:
 def test_demo_mode_true_allows_admin_routes_without_auth() -> None:
     db = MessageDatabase(":memory:")
     msg = db.create_message("Bob", "bob@example.com", "Hello there.")
-    app = create_app(db=db, admin_password="secret", demo_mode=True)
+    app = create_app(db=db, admin_password="secret", demo_mode=True, enable_gmail_poller=False)
     client = TestClient(app)
 
     cfg = client.get("/config")
@@ -244,23 +244,113 @@ def test_retry_on_failure_marks_review_required() -> None:
     db.close()
 
 
-def test_invalid_llm_output_rejected() -> None:
-    with pytest.raises(ValueError, match="Invalid category"):
-        validate_analysis(
-            {
-                "category": "InvalidCategory",
-                "priority": "Low",
-                "sentiment": "Neutral",
-                "recommendedAction": "Reply.",
-                "details": [],
-                "suggestedReply": "Thanks.",
-                "reviewRequired": False,
-                "reviewReason": "",
-            }
-        )
+def test_category_normalization_and_invalid_output_rejected() -> None:
+    synonym_res = validate_analysis(
+        {
+            "category": "Quotation Follow-up",
+            "priority": "Low",
+            "sentiment": "Neutral",
+            "recommendedAction": "Acknowledge receipt.",
+            "details": [],
+            "suggestedReply": "Thank you for confirming.",
+            "reviewRequired": False,
+            "reviewReason": "",
+        }
+    )
+    assert synonym_res["category"] == "Quotation received"
+
+    fallback_res = validate_analysis(
+        {
+            "category": "UnrecognizedCategory",
+            "priority": "Low",
+            "sentiment": "Neutral",
+            "recommendedAction": "Review manually.",
+            "details": [],
+            "suggestedReply": "Could you clarify your request?",
+            "reviewRequired": False,
+            "reviewReason": "",
+        }
+    )
+    assert fallback_res["category"] == "Unclear"
+    assert fallback_res["reviewRequired"] is True
 
     with pytest.raises(ValueError, match="Invalid priority"):
         analyze_with_llm(
             "Hello",
             llm_client=lambda _t: {"category": "General inquiry", "priority": "InvalidPriority"},
         )
+
+
+def test_health_and_gmail_deduplication() -> None:
+    db = MessageDatabase(":memory:")
+    m1 = db.create_message(
+        "Sender",
+        "sender@example.com",
+        "Subject: Quote\n\nPlease send a quote.",
+        source="gmail",
+        email_message_id="<msg-1@example.com>",
+        subject="Quote",
+    )
+    assert m1["source"] == "gmail"
+    assert db.find_by_email_message_id("<msg-1@example.com>") is not None
+    assert db.find_by_email_message_id("<missing@example.com>") is None
+
+    app = create_app(db=db, admin_password="secret", demo_mode=False, enable_gmail_poller=False)
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    h = health.json()
+    assert h["status"] == "ok"
+    assert h["provider"] == "gemini"
+    assert "gmail" in h
+    assert h["gmail"]["user"] == "artificialintelligenceppt@gmail.com"
+
+    assert client.post("/api/gmail/sync").status_code == 401
+    db.close()
+
+
+def test_send_reply_endpoint_for_gmail_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    import main as main_module
+
+    db = MessageDatabase(":memory:")
+    msg = db.create_message(
+        "Sreejith",
+        "jithums2004@gmail.com",
+        "Subject: Quotation\n\nPlease send quotation.",
+        source="gmail",
+        email_message_id="<thread-1@gmail.com>",
+        subject="Quotation",
+    )
+
+    sent_calls: list[dict] = []
+
+    def fake_send_gmail_reply(to_email: str, subject: str, reply_body: str, in_reply_to: str | None = None) -> None:
+        sent_calls.append(
+            {
+                "to_email": to_email,
+                "subject": subject,
+                "reply_body": reply_body,
+                "in_reply_to": in_reply_to,
+            }
+        )
+
+    monkeypatch.setattr(main_module, "send_gmail_reply", fake_send_gmail_reply)
+
+    app = create_app(db=db, admin_password="secret", demo_mode=False, enable_gmail_poller=False)
+    client = TestClient(app)
+
+    res = client.post(
+        f"/api/messages/{msg['id']}/send-reply",
+        headers={"x-admin-password": "secret"},
+        json={"editedReply": "Here is our updated quotation."},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["sent_via_email"] is True
+    assert body["message"]["status"] == "Replied"
+    assert len(sent_calls) == 1
+    assert sent_calls[0]["to_email"] == "jithums2004@gmail.com"
+    assert sent_calls[0]["in_reply_to"] == "<thread-1@gmail.com>"
+    db.close()
