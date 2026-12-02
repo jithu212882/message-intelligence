@@ -29,7 +29,7 @@ body {
 
 .split-layout {
   display: grid;
-  grid-template-columns: 40% 60%;
+  grid-template-columns: minmax(300px, 40%) minmax(0, 1fr);
   align-items: start;
 }
 
@@ -46,12 +46,16 @@ body {
 }
 
 .split-layout .sender-panel {
+  padding-top: 0;
   padding-right: 24px;
+  min-width: 0;
 }
 
 .split-layout .admin-panel {
+  padding-top: 0;
   padding-left: 24px;
   border-left: 1px solid #d9d9d9;
+  min-width: 0;
 }
 
 .detail-lower {
@@ -203,14 +207,40 @@ body {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 16px;
   margin-bottom: 16px;
 }
 
 .filter-group {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
+}
+
+.toolbar-row .loading-text {
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+
+.status-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.reply-options-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
 }
 
 .btn-filter {

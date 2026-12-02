@@ -14,6 +14,7 @@
 
   var adminPanel = document.getElementById('admin-panel');
   var filterButtons = document.querySelectorAll('.btn-filter');
+  var syncGmailBtn = document.getElementById('sync-gmail-btn');
   var refreshStatus = document.getElementById('refresh-status');
   var listError = document.getElementById('list-error');
   var emptyList = document.getElementById('empty-list');
@@ -37,6 +38,7 @@
   var detailAction = document.getElementById('detail-action');
   var actionCompleteBtn = document.getElementById('action-complete-btn');
   var detailEntitiesList = document.getElementById('detail-entities-list');
+  var replyOptionsBar = document.getElementById('reply-options-bar');
   var detailReply = document.getElementById('detail-reply');
   var copyReplyBtn = document.getElementById('copy-reply-btn');
   var markRepliedBtn = document.getElementById('mark-replied-btn');
@@ -183,11 +185,18 @@
 
         var tdPriority = document.createElement('td');
         var priTag = document.createElement('span');
-        applyPriorityClass(priTag, msg.priority || 'Medium');
-        priTag.textContent = msg.priority || 'Medium';
+        if (msg.status === 'Analysis failed') {
+          priTag.className = 'tag';
+          priTag.textContent = '—';
+        } else {
+          applyPriorityClass(priTag, msg.priority || 'Medium');
+          priTag.textContent = msg.priority || 'Medium';
+        }
         tdPriority.appendChild(priTag);
 
         var tdStatus = document.createElement('td');
+        var statusWrap = document.createElement('div');
+        statusWrap.className = 'status-badges';
         var statusTag = document.createElement('span');
         if (msg.status === 'Analysis failed') {
           statusTag.className = 'tag tag-priority-high';
@@ -199,14 +208,15 @@
           statusTag.className = 'tag';
           statusTag.textContent = msg.status;
         }
-        tdStatus.appendChild(statusTag);
+        statusWrap.appendChild(statusTag);
 
         if (msg.status === 'New' && msg.reviewRequired) {
           var revTag = document.createElement('span');
-          revTag.className = 'tag tag-inline-gap';
+          revTag.className = 'tag';
           revTag.textContent = 'Review required';
-          tdStatus.appendChild(revTag);
+          statusWrap.appendChild(revTag);
         }
+        tdStatus.appendChild(statusWrap);
 
         tr.appendChild(tdTime);
         tr.appendChild(tdSender);
@@ -266,6 +276,57 @@
     detailEntitiesList.appendChild(dd);
   }
 
+  function renderReplyOptions(msg) {
+    if (!replyOptionsBar) return;
+    replyOptionsBar.innerHTML = '';
+
+    var options = Array.isArray(msg.suggestedReplies) ? msg.suggestedReplies.slice(0, 4) : [];
+    if (options.length === 0 && msg.suggestedReply) {
+      options = [msg.suggestedReply];
+    }
+
+    function setActiveOption(activeBtn) {
+      var btns = replyOptionsBar.querySelectorAll('button');
+      for (var b = 0; b < btns.length; b++) {
+        btns[b].classList.remove('is-active');
+      }
+      if (activeBtn) {
+        activeBtn.classList.add('is-active');
+      }
+    }
+
+    for (var i = 0; i < options.length; i++) {
+      (function (idx, text) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'btn btn-filter' + (idx === 0 && (!msg.suggestedReply || msg.suggestedReply === text) ? ' is-active' : '');
+        btn.textContent = 'Option ' + (idx + 1);
+        btn.title = text;
+        btn.addEventListener('click', function () {
+          setActiveOption(btn);
+          if (detailReply) {
+            detailReply.value = text;
+            detailReply.focus();
+          }
+        });
+        replyOptionsBar.appendChild(btn);
+      })(i, options[i]);
+    }
+
+    var manualBtn = document.createElement('button');
+    manualBtn.type = 'button';
+    manualBtn.className = 'btn btn-filter' + (options.length === 0 ? ' is-active' : '');
+    manualBtn.textContent = 'Write manually';
+    manualBtn.addEventListener('click', function () {
+      setActiveOption(manualBtn);
+      if (detailReply) {
+        detailReply.value = '';
+        detailReply.focus();
+      }
+    });
+    replyOptionsBar.appendChild(manualBtn);
+  }
+
   function renderDetail(msg) {
     selectedActionCompleted = Boolean(msg.actionCompleted);
     detailSender.textContent = msg.name + ' <' + msg.email + '>';
@@ -289,8 +350,13 @@
       detailCategory.textContent = msg.category || (msg.status === 'Analysis failed' ? 'Unavailable' : 'Pending');
     }
     if (detailPriority) {
-      detailPriority.textContent = msg.priority || 'Medium';
-      applyPriorityClass(detailPriority, msg.priority || 'Medium');
+      if (msg.status === 'Analysis failed') {
+        detailPriority.className = 'tag';
+        detailPriority.textContent = '—';
+      } else {
+        detailPriority.textContent = msg.priority || 'Medium';
+        applyPriorityClass(detailPriority, msg.priority || 'Medium');
+      }
     }
     if (detailSentiment) {
       detailSentiment.textContent = msg.sentiment || 'Neutral';
@@ -329,6 +395,7 @@
       ? 'btn btn-primary btn-compact'
       : 'btn btn-secondary btn-compact';
 
+    // Extracted details
     detailEntitiesList.innerHTML = '';
     var entities = msg.extractedEntities || {};
     var names = entities.names || [];
@@ -355,6 +422,8 @@
         addEntityRow(msg.details[i].label, msg.details[i].value);
       }
     }
+
+    renderReplyOptions(msg);
 
     detailReply.value = msg.suggestedReply || '';
     if (msg.status === 'Replied') {
@@ -428,6 +497,39 @@
         .catch(function (err) {
           setSending(false);
           showError(err.message || 'Unable to send your message. Please try again.');
+        });
+    });
+  }
+
+  if (syncGmailBtn) {
+    syncGmailBtn.addEventListener('click', function () {
+      setHidden(listError, true);
+      syncGmailBtn.disabled = true;
+      syncGmailBtn.textContent = 'Syncing…';
+      fetch('/api/gmail/sync', { method: 'POST' })
+        .then(function (res) {
+          return res.json().then(function (data) {
+            if (!res.ok) {
+              throw new Error((data && data.error) || 'Gmail sync failed.');
+            }
+            return data;
+          });
+        })
+        .then(function (data) {
+          syncGmailBtn.disabled = false;
+          syncGmailBtn.textContent = 'Sync Gmail';
+          if (refreshStatus) {
+            refreshStatus.textContent = 'Synced ' + (data.synced || 0) + ' email(s)';
+          }
+          loadMessages();
+        })
+        .catch(function (err) {
+          syncGmailBtn.disabled = false;
+          syncGmailBtn.textContent = 'Sync Gmail';
+          if (listError) {
+            listError.textContent = err.message || 'Gmail sync failed.';
+          }
+          setHidden(listError, false);
         });
     });
   }
