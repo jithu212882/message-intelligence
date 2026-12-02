@@ -52,7 +52,7 @@ def _extract_plain_text(msg: email.message.Message) -> str:
 def sync_gmail_inbox(
     db: MessageDatabase,
     llm_client: Optional[Callable[[str], dict[str, Any]]] = None,
-    max_emails: int = 5,
+    max_emails: int = 15,
 ) -> dict[str, Any]:
     if not settings.gmail_configured:
         return {
@@ -68,7 +68,7 @@ def sync_gmail_inbox(
     try:
         mail.login(settings.gmail_user, settings.gmail_app_password)
         mail.select("INBOX")
-        typ, data = mail.search(None, "UNSEEN")
+        typ, data = mail.search(None, "ALL")
         if typ != "OK" or not data or not data[0]:
             return {"synced": 0, "skipped": 0, "status": "ok"}
 
