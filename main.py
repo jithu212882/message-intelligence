@@ -152,15 +152,16 @@ def create_app(
         return {"demoMode": is_demo}
 
     @app.post("/api/gmail/sync")
-    def manual_gmail_sync(request: Request) -> dict[str, Any]:
+    def manual_gmail_sync(request: Request, max_emails: int = 15) -> dict[str, Any]:
         require_auth(request)
         if not settings.gmail_configured:
             raise HTTPException(
                 status_code=400,
                 detail="GMAIL_APP_PASSWORD is not configured in .env yet.",
             )
+        limit = max(1, min(max_emails, 50))
         try:
-            res = sync_gmail_inbox(database, llm_client=llm_client, max_emails=5)
+            res = sync_gmail_inbox(database, llm_client=llm_client, max_emails=limit)
             gmail_state["lastSyncStatus"] = res.get("status", "ok")
             gmail_state["lastError"] = ""
             return res
