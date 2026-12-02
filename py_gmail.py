@@ -1,0 +1,168 @@
+from __future__ import annotations
+
+import email
+import imaplib
+import logging
+import smtplib
+from email.header import decode_header
+from email.message import EmailMessage
+from email.utils import parseaddr, parsedate_to_datetime
+from typing import Any, Callable, Optional
+
+from py_config import settings
+from py_db import MessageDatabase
+from py_llm import analyze_message_sync
+
+logger = logging.getLogger("message_intelligence.gmail")
+
+
+def _decode_mime_header(value: Optional[str]) -> str:
+    if not value:
+        return ""
+    parts = decode_header(value)
+    decoded: list[str] = []
+    for chunk, charset in parts:
+        if isinstance(chunk, bytes):
+            decoded.append(chunk.decode(charset or "utf-8", errors="replace"))
+        else:
+            decoded.append(chunk)
+    return "".join(decoded).strip()
+
+
+def _extract_plain_text(msg: email.message.Message) -> str:
+    if msg.is_multipart():
+        for part in msg.walk():
+            content_type = part.get_content_type()
+            disposition = str(part.get("Content-Disposition") or "")
+            if content_type == "text/plain" and "attachment" not in disposition.lower():
+                payload = part.get_payload(decode=True)
+                if payload is not None:
+                    charset = part.get_content_charset() or "utf-8"
+                    return payload.decode(charset, errors="replace").strip()
+        return ""
+    payload = msg.get_payload(decode=True)
+    if payload is None:
+        return str(msg.get_payload() or "").strip()
+    charset = msg.get_content_charset() or "utf-8"
+    return payload.decode(charset, errors="replace").strip()
+
+
+def sync_gmail_inbox(
+    db: MessageDatabase,
+    llm_client: Optional[Callable[[str], dict[str, Any]]] = None,
+    max_emails: int = 5,
+) -> dict[str, Any]:
+    if not settings.gmail_configured:
+        return {
+            "synced": 0,
+            "skipped": 0,
+            "status": "not_configured",
+            "detail": "GMAIL_APP_PASSWORD is not configured.",
+        }
+
+    imported = 0
+    skipped = 0
+    mail = imaplib.IMAP4_SSL("imap.gmail.com", 993)
+    try:
+        mail.login(settings.gmail_user, settings.gmail_app_password)
+        mail.select("INBOX")
+        typ, data = mail.search(None, "UNSEEN")
+        if typ != "OK" or not data or not data[0]:
+            return {"synced": 0, "skipped": 0, "status": "ok"}
+
+        ids = data[0].split()[-max_emails:]
+        for uid in ids:
+            res_type, msg_data = mail.fetch(uid, "(RFC822)")
+            if res_type != "OK" or not msg_data:
+                continue
+            raw_bytes = None
+            for part in msg_data:
+                if isinstance(part, tuple):
+                    raw_bytes = part[1]
+                    break
+            if not raw_bytes:
+                continue
+
+            parsed = email.message_from_bytes(raw_bytes)
+            msg_id_header = (parsed.get("Message-ID") or "").strip()
+            if msg_id_header and db.find_by_email_message_id(msg_id_header):
+                skipped += 1
+                continue
+
+            sender_raw = _decode_mime_header(parsed.get("From"))
+            sender_name, sender_email = parseaddr(sender_raw)
+            if not sender_email:
+                continue
+            display_name = sender_name or sender_email.split("@")[0]
+
+            subject = _decode_mime_header(parsed.get("Subject")) or "(No subject)"
+            body_text = _extract_plain_text(parsed)
+            if not body_text:
+                body_text = subject
+
+            created_at = None
+            date_hdr = parsed.get("Date")
+            if date_hdr:
+                try:
+                    dt = parsedate_to_datetime(date_hdr)
+                    created_at = dt.astimezone().isoformat()
+                except Exception:
+                    created_at = None
+
+            if not msg_id_header and db.find_by_email_fingerprint(sender_email, subject, created_at):
+                skipped += 1
+                continue
+
+            full_message = f"Subject: {subject}\n\n{body_text}" if subject != "(No subject)" else body_text
+            created = db.create_message(
+                name=display_name[:120],
+                email=sender_email[:200],
+                message=full_message[: settings.max_message_length],
+                source="gmail",
+                email_message_id=msg_id_header or None,
+                subject=subject[:300],
+                created_at=created_at,
+            )
+            analyze_message_sync(
+                created["id"],
+                created["message"],
+                db,
+                llm_client=llm_client,
+                received_at=created["createdAt"],
+            )
+            imported += 1
+        return {"synced": imported, "skipped": skipped, "status": "ok"}
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+
+
+def send_gmail_reply(
+    to_email: str,
+    subject: str,
+    reply_body: str,
+    in_reply_to: Optional[str] = None,
+) -> None:
+    if not settings.gmail_configured:
+        raise RuntimeError("GMAIL_APP_PASSWORD is not configured.")
+
+    msg = EmailMessage()
+    msg["From"] = settings.gmail_user
+    msg["To"] = to_email
+    clean_subject = (subject or "").strip()
+    if clean_subject and not clean_subject.lower().startswith("re:"):
+        msg["Subject"] = f"Re: {clean_subject}"
+    else:
+        msg["Subject"] = clean_subject or "Re: Your message"
+
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = in_reply_to
+
+    msg.set_content(reply_body)
+
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as smtp:
+        smtp.login(settings.gmail_user, settings.gmail_app_password)
+        smtp.send_message(msg)

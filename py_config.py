@@ -10,16 +10,48 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 
+def _clean_env(name: str, default: str = "") -> str:
+    return os.getenv(name, default).strip().strip('"').strip("'").strip()
+
+
+def _parse_csv_env(name: str, default: str) -> tuple[str, ...]:
+    raw = _clean_env(name, default)
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 @dataclass(frozen=True)
 class Settings:
-    port: int = int(os.getenv("PORT", "3000"))
-    admin_password: str = os.getenv("ADMIN_PASSWORD", "admin123")
-    demo_mode: bool = os.getenv("DEMO_MODE", "false").strip().lower() == "true"
-    llm_provider: str = os.getenv("LLM_PROVIDER", "openai").strip().lower()
-    llm_model: str = os.getenv("LLM_MODEL", "gpt-4o-mini").strip()
-    llm_api_key: str = (os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
-    db_path: str = os.getenv("DB_PATH", str(BASE_DIR / "data" / "messages.db"))
+    port: int = int(_clean_env("PORT", "3000") or "3000")
+    admin_password: str = _clean_env("ADMIN_PASSWORD", "admin123")
+    demo_mode: bool = _clean_env("DEMO_MODE", "false").lower() == "true"
+    llm_provider: str = _clean_env("LLM_PROVIDER", "gemini").lower()
+    llm_model: str = _clean_env("GEMINI_MODEL") or _clean_env("LLM_MODEL") or "gemini-3.5-flash-lite"
+    gemini_fallback_models: tuple[str, ...] = _parse_csv_env(
+        "GEMINI_FALLBACK_MODELS",
+        "gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.8-flash,gemma-4-31b-it",
+    )
+    llm_api_key: str = (
+        _clean_env("GEMINI_API_KEY")
+        or _clean_env("GOOGLE_API_KEY")
+        or _clean_env("LLM_API_KEY")
+    )
+    groq_api_key: str = _clean_env("GROQ_API_KEY")
+    db_path: str = _clean_env("DB_PATH", str(BASE_DIR / "data" / "messages.db"))
     max_message_length: int = 5000
+    gmail_user: str = _clean_env("GMAIL_USER", "artificialintelligenceppt@gmail.com")
+    gmail_app_password: str = _clean_env("GMAIL_APP_PASSWORD", "").replace(" ", "")
+    gmail_poll_seconds: int = max(3, int(_clean_env("GMAIL_POLL_SECONDS", "10") or "10"))
+    gmail_auto_sync: bool = _clean_env("GMAIL_AUTO_SYNC", "true").lower() == "true"
+
+    @property
+    def gmail_configured(self) -> bool:
+        pwd = self.gmail_app_password
+        return bool(
+            self.gmail_user
+            and pwd
+            and not pwd.startswith("<")
+            and "PASTE_" not in pwd.upper()
+        )
 
 
 settings = Settings()
