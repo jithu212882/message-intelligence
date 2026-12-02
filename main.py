@@ -38,8 +38,9 @@ def create_app(
     llm_client: Optional[Callable[[str], dict[str, Any]]] = None,
     enable_gmail_poller: bool = True,
 ) -> FastAPI:
-    database = db or MessageDatabase(settings.db_path)
-    pwd = admin_password if admin_password is not None else settings.admin_password
+    database = db or MessageDatabase(settings.db_path, database_url=settings.database_url)
+    pwd = (admin_password if admin_password is not None else settings.admin_password).strip()
+    auth_enabled = bool(pwd)
     is_demo = demo_mode if demo_mode is not None else settings.demo_mode
     max_len = max_message_length if max_message_length is not None else settings.max_message_length
     session_secret = hashlib.sha256(f"{pwd}:session".encode("utf-8")).hexdigest()
@@ -112,7 +113,7 @@ def create_app(
         ).hexdigest()
 
     def is_authenticated(request: Request) -> bool:
-        if is_demo:
+        if is_demo or not auth_enabled:
             return True
         expected = make_session_token()
         cookie_token = request.cookies.get("mi_session")
@@ -220,9 +221,16 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc) or "Unable to analyze message.")
 
+    @app.get("/admin/auth-status")
+    def admin_auth_status(request: Request) -> dict[str, bool]:
+        return {
+            "authRequired": auth_enabled and not is_demo,
+            "authenticated": is_authenticated(request),
+        }
+
     @app.post("/admin/login")
     def admin_login(payload: LoginRequest, response: Response) -> dict[str, bool]:
-        if payload.password != pwd:
+        if auth_enabled and payload.password != pwd:
             raise HTTPException(status_code=401, detail="Invalid password.")
         token = make_session_token()
         response.set_cookie(
@@ -318,6 +326,7 @@ def create_app(
         )
         return {"message": updated}
 
+    @app.post("/api/messages/{msg_id}/reply")
     @app.post("/api/messages/{msg_id}/send-reply")
     async def send_reply_endpoint(msg_id: int, request: Request) -> dict[str, Any]:
         require_auth(request)
@@ -341,7 +350,8 @@ def create_app(
 
         sent_via_email = False
         should_email = existing.get("source") == "gmail" or body.get("sendEmail") is True
-        if should_email and settings.gmail_configured and EMAIL_REGEX.match(existing.get("email", "")):
+        can_email = settings.resend_configured or settings.gmail_configured
+        if should_email and can_email and EMAIL_REGEX.match(existing.get("email", "")):
             try:
                 send_gmail_reply(
                     to_email=existing["email"],
@@ -351,7 +361,7 @@ def create_app(
                 )
                 sent_via_email = True
             except Exception as exc:
-                raise HTTPException(status_code=502, detail=f"Failed to send Gmail reply: {exc}")
+                raise HTTPException(status_code=502, detail=f"Failed to send email reply: {exc}")
 
         updated = database.update_message_admin(
             msg_id,

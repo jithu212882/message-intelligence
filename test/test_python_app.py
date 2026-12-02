@@ -30,7 +30,7 @@ def test_valid_message_immediate_analysis_and_entities() -> None:
             "reviewReason": "",
         }
 
-    app = create_app(db=db, admin_password="secret", demo_mode=False, llm_client=mock_llm, enable_gmail_poller=False)
+    app = create_app(db=db, admin_password="secret", demo_mode=False, llm_client=mock_llm)
     client = TestClient(app)
 
     res = client.post(
@@ -90,7 +90,7 @@ def test_failed_analysis_sets_analysis_failed_and_supports_retry() -> None:
             "reviewReason": "",
         }
 
-    app = create_app(db=db, admin_password="secret", demo_mode=True, llm_client=flaky_llm, enable_gmail_poller=False)
+    app = create_app(db=db, admin_password="secret", demo_mode=True, llm_client=flaky_llm)
     client = TestClient(app)
 
     res = client.post(
@@ -115,7 +115,7 @@ def test_failed_analysis_sets_analysis_failed_and_supports_retry() -> None:
 
 def test_empty_and_too_long_message_rejected() -> None:
     db = MessageDatabase(":memory:")
-    app = create_app(db=db, admin_password="secret", max_message_length=100, enable_gmail_poller=False)
+    app = create_app(db=db, admin_password="secret", max_message_length=100)
     client = TestClient(app)
 
     res_empty = client.post(
@@ -135,7 +135,7 @@ def test_empty_and_too_long_message_rejected() -> None:
 def test_auth_required_when_demo_mode_false() -> None:
     db = MessageDatabase(":memory:")
     msg = db.create_message("Bob", "bob@example.com", "Hello there.")
-    app = create_app(db=db, admin_password="secret", demo_mode=False, enable_gmail_poller=False)
+    app = create_app(db=db, admin_password="secret", demo_mode=False)
     client = TestClient(app)
 
     cfg = client.get("/config")
@@ -151,7 +151,7 @@ def test_auth_required_when_demo_mode_false() -> None:
 def test_demo_mode_true_allows_admin_routes_without_auth() -> None:
     db = MessageDatabase(":memory:")
     msg = db.create_message("Bob", "bob@example.com", "Hello there.")
-    app = create_app(db=db, admin_password="secret", demo_mode=True, enable_gmail_poller=False)
+    app = create_app(db=db, admin_password="secret", demo_mode=True)
     client = TestClient(app)
 
     cfg = client.get("/config")
@@ -341,7 +341,7 @@ def test_send_reply_endpoint_for_gmail_message(monkeypatch: pytest.MonkeyPatch) 
     client = TestClient(app)
 
     res = client.post(
-        f"/api/messages/{msg['id']}/send-reply",
+        f"/api/messages/{msg['id']}/reply",
         headers={"x-admin-password": "secret"},
         json={"editedReply": "Here is our updated quotation."},
     )
@@ -353,4 +353,60 @@ def test_send_reply_endpoint_for_gmail_message(monkeypatch: pytest.MonkeyPatch) 
     assert len(sent_calls) == 1
     assert sent_calls[0]["to_email"] == "jithums2004@gmail.com"
     assert sent_calls[0]["in_reply_to"] == "<thread-1@gmail.com>"
+    assert client.post(f"/api/messages/{msg['id']}/reply", json={"editedReply": "x"}).status_code == 401
+    db.close()
+
+
+def test_sslmode_and_resend_and_timeout_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from py_db import _ensure_sslmode_require
+    import py_gmail
+    import py_llm
+
+    assert "sslmode=require" in _ensure_sslmode_require("postgres://user:pass@db.supabase.co:5432/postgres")
+    assert "sslmode=verify-full" in _ensure_sslmode_require("postgresql://user:pass@host:5432/db?sslmode=verify-full")
+
+    assert py_llm._is_retryable_model_error(TimeoutError("timed out")) is True
+
+    posted: list[dict] = []
+
+    class FakeResp:
+        status_code = 200
+        text = '{"id": "re_123"}'
+
+    def fake_post(url: str, headers: dict, json: dict, timeout: float) -> FakeResp:
+        posted.append({"url": url, "headers": headers, "json": json})
+        return FakeResp()
+
+    from dataclasses import replace
+    monkeypatch.setattr(py_gmail.httpx, "post", fake_post)
+    monkeypatch.setattr(py_gmail, "settings", replace(py_gmail.settings, resend_api_key="re_test_key"))
+    py_gmail.send_gmail_reply(
+        "client@example.com",
+        "Quotation",
+        body_text="Thanks for reaching out.",
+        in_reply_to="<abc@gmail.com>",
+    )
+    assert len(posted) == 1
+    assert posted[0]["url"] == "https://api.resend.com/emails"
+    assert posted[0]["json"]["to"] == ["client@example.com"]
+    assert posted[0]["json"]["headers"]["In-Reply-To"] == "<abc@gmail.com>"
+
+
+def test_auth_bypassed_when_admin_password_unset() -> None:
+    db = MessageDatabase(":memory:")
+    msg = db.create_message("Bob", "bob@example.com", "Hello there.")
+    app = create_app(db=db, admin_password="", demo_mode=False, enable_gmail_poller=False)
+    client = TestClient(app)
+
+    auth_status = client.get("/admin/auth-status")
+    assert auth_status.status_code == 200
+    assert auth_status.json() == {"authRequired": False, "authenticated": True}
+
+    assert client.get("/admin/messages").status_code == 200
+    assert client.get(f"/admin/messages/{msg['id']}").status_code == 200
+    reply_res = client.post(f"/api/messages/{msg['id']}/reply", json={"editedReply": "Thanks Bob!"})
+    assert reply_res.status_code == 200
+    assert reply_res.json()["message"]["status"] == "Replied"
+    # /api/gmail/sync should bypass 401 auth (may return 400 if GMAIL_APP_PASSWORD is unset, or 200 if set)
+    assert client.post("/api/gmail/sync").status_code != 401
     db.close()

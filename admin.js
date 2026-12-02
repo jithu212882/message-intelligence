@@ -95,10 +95,10 @@
     logoutBtn.hidden = true;
   }
 
-  function showDashboard() {
+  function showDashboard(showLogout) {
     loginSection.hidden = true;
     dashboardSection.hidden = false;
-    logoutBtn.hidden = false;
+    logoutBtn.hidden = (showLogout === false);
     startAutoRefresh();
     loadMessages();
   }
@@ -498,7 +498,7 @@
     markRepliedBtn.disabled = true;
     markRepliedBtn.textContent = 'Sending…';
 
-    fetch('/api/messages/' + encodeURIComponent(selectedMessageId) + '/send-reply', {
+    fetch('/api/messages/' + encodeURIComponent(selectedMessageId) + '/reply', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -529,14 +529,30 @@
       });
   });
 
-  // Check if already authenticated
-  fetch('/admin/messages?filter=all').then(function (res) {
-    if (res.status === 401) {
-      showLogin();
-    } else if (res.ok) {
-      showDashboard();
-    } else {
-      showLogin();
-    }
-  });
+  // Check auth status on load (bypass login when ADMIN_PASSWORD is unset)
+  fetch('/admin/auth-status')
+    .then(function (res) {
+      if (!res.ok) throw new Error('auth-status unavailable');
+      return res.json();
+    })
+    .then(function (data) {
+      if (!data.authRequired) {
+        showDashboard(false);
+      } else if (data.authenticated) {
+        showDashboard(true);
+      } else {
+        showLogin();
+      }
+    })
+    .catch(function () {
+      fetch('/admin/messages?filter=all').then(function (res) {
+        if (res.status === 401) {
+          showLogin();
+        } else if (res.ok) {
+          showDashboard(true);
+        } else {
+          showLogin();
+        }
+      });
+    });
 })();
