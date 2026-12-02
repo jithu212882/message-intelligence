@@ -53,9 +53,13 @@ class MessageDatabase:
             migrations = {
                 "extracted_entities_json": "TEXT",
                 "missing_information_json": "TEXT",
+                "suggested_replies_json": "TEXT",
                 "error_message": "TEXT",
                 "action_completed": "INTEGER NOT NULL DEFAULT 0",
                 "replied_at": "TEXT",
+                "source": "TEXT NOT NULL DEFAULT 'web'",
+                "email_message_id": "TEXT",
+                "subject": "TEXT",
             }
             for col_name, col_type in migrations.items():
                 if col_name not in existing_cols:
@@ -88,6 +92,15 @@ class MessageDatabase:
                 pass
 
         suggested = row["edited_reply"] if row["edited_reply"] is not None else (row["suggested_reply"] or "")
+        suggested_replies: list[str] = []
+        if "suggested_replies_json" in row.keys() and row["suggested_replies_json"]:
+            try:
+                suggested_replies = json.loads(row["suggested_replies_json"])
+            except Exception:
+                suggested_replies = []
+        if not suggested_replies and row["suggested_reply"]:
+            suggested_replies = [row["suggested_reply"]]
+
         return {
             "id": row["id"],
             "name": row["name"],
@@ -103,26 +116,71 @@ class MessageDatabase:
             "extractedEntities": extracted_entities,
             "missingInformation": missing_information,
             "suggestedReply": suggested,
+            "suggestedReplies": suggested_replies,
             "reviewRequired": bool(row["review_required"]),
             "reviewReason": row["review_reason"] or "",
             "errorMessage": row["error_message"] or "",
             "actionCompleted": bool(row["action_completed"]),
             "repliedAt": row["replied_at"] or "",
             "retryCount": row["retry_count"],
+            "source": row["source"] if "source" in row.keys() and row["source"] else "web",
+            "emailMessageId": row["email_message_id"] if "email_message_id" in row.keys() and row["email_message_id"] else "",
+            "subject": row["subject"] if "subject" in row.keys() and row["subject"] else "",
         }
 
-    def create_message(self, name: str, email: str, message: str) -> dict[str, Any]:
-        created_at = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    def create_message(
+        self,
+        name: str,
+        email: str,
+        message: str,
+        source: str = "web",
+        email_message_id: Optional[str] = None,
+        subject: Optional[str] = None,
+        created_at: Optional[str] = None,
+    ) -> dict[str, Any]:
+        ts = created_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         with self._lock:
             cur = self._conn.execute(
-                "INSERT INTO messages (name, email, message, created_at, status) VALUES (?, ?, ?, ?, ?)",
-                (name.strip(), email.strip(), message.strip(), created_at, "Analysis pending"),
+                """
+                INSERT INTO messages (name, email, message, created_at, status, source, email_message_id, subject)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    name.strip(),
+                    email.strip(),
+                    message.strip(),
+                    ts,
+                    "Analysis pending",
+                    source,
+                    email_message_id,
+                    subject,
+                ),
             )
             self._conn.commit()
             msg_id = int(cur.lastrowid)
         result = self.get_message_by_id(msg_id)
         assert result is not None
         return result
+
+    def find_by_email_message_id(self, email_message_id: str) -> Optional[dict[str, Any]]:
+        if not email_message_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM messages WHERE email_message_id = ?",
+                (email_message_id,),
+            ).fetchone()
+        return self._format_row(row)
+
+    def find_by_email_fingerprint(self, sender_email: str, subject: str, created_at: Optional[str]) -> Optional[dict[str, Any]]:
+        if not sender_email or not created_at:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM messages WHERE source = 'gmail' AND email = ? AND subject = ? AND created_at = ?",
+                (sender_email.strip(), (subject or "").strip(), created_at),
+            ).fetchone()
+        return self._format_row(row)
 
     def get_message_by_id(self, msg_id: int) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -182,6 +240,7 @@ class MessageDatabase:
                     extracted_entities_json = ?,
                     missing_information_json = ?,
                     suggested_reply = ?,
+                    suggested_replies_json = ?,
                     review_required = ?,
                     review_reason = ?,
                     error_message = ''
@@ -197,6 +256,7 @@ class MessageDatabase:
                     json.dumps(analysis.get("extractedEntities", {"names": [], "dates": [], "requestedActions": []})),
                     json.dumps(analysis.get("missingInformation", [])),
                     analysis["suggestedReply"],
+                    json.dumps(analysis.get("suggestedReplies", [analysis["suggestedReply"]])),
                     1 if analysis.get("reviewRequired") else 0,
                     analysis.get("reviewReason", ""),
                     msg_id,

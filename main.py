@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import logging
 import re
+from contextlib import asynccontextmanager
 from typing import Any, Callable, Optional
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
@@ -12,8 +15,10 @@ from pydantic import BaseModel
 
 from py_config import BASE_DIR, settings
 from py_db import MessageDatabase
+from py_gmail import send_gmail_reply, sync_gmail_inbox
 from py_llm import analyze_message_sync, analyze_with_llm
 
+logger = logging.getLogger("message_intelligence")
 EMAIL_REGEX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 
@@ -31,8 +36,60 @@ def create_app(
     demo_mode: Optional[bool] = None,
     max_message_length: Optional[int] = None,
     llm_client: Optional[Callable[[str], dict[str, Any]]] = None,
+    enable_gmail_poller: bool = True,
 ) -> FastAPI:
-    app = FastAPI(title="Message Intelligence", version="1.1.0")
+    database = db or MessageDatabase(settings.db_path)
+    pwd = admin_password if admin_password is not None else settings.admin_password
+    is_demo = demo_mode if demo_mode is not None else settings.demo_mode
+    max_len = max_message_length if max_message_length is not None else settings.max_message_length
+    session_secret = hashlib.sha256(f"{pwd}:session".encode("utf-8")).hexdigest()
+
+    gmail_state: dict[str, Any] = {
+        "user": settings.gmail_user,
+        "configured": settings.gmail_configured,
+        "autoSync": settings.gmail_auto_sync,
+        "pollSeconds": settings.gmail_poll_seconds,
+        "lastSyncStatus": "ready" if settings.gmail_configured else "awaiting_app_password",
+        "lastError": "",
+    }
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        stop_event = asyncio.Event()
+        poller_task = None
+
+        async def _poll_loop() -> None:
+            while not stop_event.is_set():
+                try:
+                    res = await asyncio.to_thread(sync_gmail_inbox, database, llm_client, 5)
+                    gmail_state["lastSyncStatus"] = res.get("status", "ok")
+                    gmail_state["lastError"] = ""
+                except Exception as exc:
+                    logger.warning("Gmail background sync error: %s", exc)
+                    gmail_state["lastSyncStatus"] = "error"
+                    gmail_state["lastError"] = str(exc)[:200]
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=settings.gmail_poll_seconds)
+                except asyncio.TimeoutError:
+                    pass
+
+        if enable_gmail_poller and settings.gmail_auto_sync and settings.gmail_configured:
+            poller_task = asyncio.create_task(_poll_loop())
+        elif not settings.gmail_configured:
+            logger.info("Gmail auto-sync paused: GMAIL_APP_PASSWORD is not configured yet.")
+
+        try:
+            yield
+        finally:
+            stop_event.set()
+            if poller_task is not None:
+                poller_task.cancel()
+                try:
+                    await poller_task
+                except asyncio.CancelledError:
+                    pass
+
+    app = FastAPI(title="Message Intelligence", version="1.2.0", lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
@@ -46,12 +103,6 @@ def create_app(
         allow_methods=["*"],
         allow_headers=["*"],
     )
-
-    database = db or MessageDatabase(settings.db_path)
-    pwd = admin_password if admin_password is not None else settings.admin_password
-    is_demo = demo_mode if demo_mode is not None else settings.demo_mode
-    max_len = max_message_length if max_message_length is not None else settings.max_message_length
-    session_secret = hashlib.sha256(f"{pwd}:session".encode("utf-8")).hexdigest()
 
     def make_session_token() -> str:
         return hmac.new(
@@ -86,9 +137,36 @@ def create_app(
                 detail="Authentication required.",
             )
 
+    @app.get("/health")
+    def get_health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "provider": settings.llm_provider,
+            "model": settings.llm_model,
+            "gmail": gmail_state,
+        }
+
     @app.get("/config")
     def get_config() -> dict[str, bool]:
         return {"demoMode": is_demo}
+
+    @app.post("/api/gmail/sync")
+    def manual_gmail_sync(request: Request) -> dict[str, Any]:
+        require_auth(request)
+        if not settings.gmail_configured:
+            raise HTTPException(
+                status_code=400,
+                detail="GMAIL_APP_PASSWORD is not configured in .env yet.",
+            )
+        try:
+            res = sync_gmail_inbox(database, llm_client=llm_client, max_emails=5)
+            gmail_state["lastSyncStatus"] = res.get("status", "ok")
+            gmail_state["lastError"] = ""
+            return res
+        except Exception as exc:
+            gmail_state["lastSyncStatus"] = "error"
+            gmail_state["lastError"] = str(exc)[:200]
+            raise HTTPException(status_code=502, detail=f"Gmail sync failed: {exc}")
 
     @app.post("/messages", status_code=status.HTTP_201_CREATED)
     async def create_message(request: Request) -> dict[str, Any]:
@@ -101,21 +179,21 @@ def create_app(
             raise HTTPException(status_code=400, detail="Request body is required.")
 
         name = body.get("name")
-        email = body.get("email")
+        email_addr = body.get("email")
         message = body.get("message")
 
         if not isinstance(name, str) or not name.strip():
             raise HTTPException(status_code=400, detail="Name is required.")
         if len(name.strip()) > 120:
             raise HTTPException(status_code=400, detail="Name must be 120 characters or fewer.")
-        if not isinstance(email, str) or not EMAIL_REGEX.match(email.strip()) or len(email.strip()) > 200:
+        if not isinstance(email_addr, str) or not EMAIL_REGEX.match(email_addr.strip()) or len(email_addr.strip()) > 200:
             raise HTTPException(status_code=400, detail="A valid email address is required.")
         if not isinstance(message, str) or not message.strip():
             raise HTTPException(status_code=400, detail="Message is required.")
         if len(message.strip()) > max_len:
             raise HTTPException(status_code=400, detail=f"Message must be {max_len} characters or fewer.")
 
-        created = database.create_message(name, email, message)
+        created = database.create_message(name, email_addr, message, source="web")
         analyzed = analyze_message_sync(
             created["id"],
             created["message"],
@@ -195,6 +273,10 @@ def create_app(
     @app.patch("/admin/messages/{msg_id}")
     async def patch_admin_message(msg_id: int, request: Request) -> dict[str, Any]:
         require_auth(request)
+        existing = database.get_message_by_id(msg_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Message not found.")
+
         try:
             body = await request.json()
         except Exception:
@@ -214,15 +296,73 @@ def create_app(
         if action_completed is not None and not isinstance(action_completed, bool):
             raise HTTPException(status_code=400, detail="actionCompleted must be a boolean.")
 
+        if new_status == "Replied" and existing.get("source") == "gmail":
+            reply_text = edited_reply if edited_reply is not None else existing.get("suggestedReply", "")
+            if not reply_text.strip():
+                raise HTTPException(status_code=400, detail="Reply text cannot be empty.")
+            try:
+                send_gmail_reply(
+                    to_email=existing["email"],
+                    subject=existing.get("subject", ""),
+                    reply_body=reply_text,
+                    in_reply_to=existing.get("emailMessageId") or None,
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Failed to send Gmail reply: {exc}")
+
         updated = database.update_message_admin(
             msg_id,
             status=new_status,
             edited_reply=edited_reply,
             action_completed=action_completed,
         )
-        if updated is None:
-            raise HTTPException(status_code=404, detail="Message not found.")
         return {"message": updated}
+
+    @app.post("/api/messages/{msg_id}/send-reply")
+    async def send_reply_endpoint(msg_id: int, request: Request) -> dict[str, Any]:
+        require_auth(request)
+        existing = database.get_message_by_id(msg_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Message not found.")
+
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+
+        edited_reply = body.get("editedReply")
+        if edited_reply is None:
+            edited_reply = body.get("reply")
+        reply_text = edited_reply if isinstance(edited_reply, str) else existing.get("suggestedReply", "")
+        if not reply_text.strip():
+            raise HTTPException(status_code=400, detail="Reply text cannot be empty.")
+
+        sent_via_email = False
+        should_email = existing.get("source") == "gmail" or body.get("sendEmail") is True
+        if should_email and settings.gmail_configured and EMAIL_REGEX.match(existing.get("email", "")):
+            try:
+                send_gmail_reply(
+                    to_email=existing["email"],
+                    subject=existing.get("subject", ""),
+                    reply_body=reply_text,
+                    in_reply_to=existing.get("emailMessageId") or None,
+                )
+                sent_via_email = True
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail=f"Failed to send Gmail reply: {exc}")
+
+        updated = database.update_message_admin(
+            msg_id,
+            status="Replied",
+            edited_reply=reply_text,
+        )
+        return {
+            "ok": True,
+            "sent_via_email": sent_via_email,
+            "message": updated,
+        }
 
     no_cache = {"Cache-Control": "no-store, no-cache, must-revalidate"}
 
