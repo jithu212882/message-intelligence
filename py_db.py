@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+logger = logging.getLogger("message_intelligence.db")
 
 
 def _ensure_sslmode_require(database_url: str) -> str:
@@ -83,38 +86,45 @@ class MessageDatabase:
                     except Exception:
                         pass
 
-                self._execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS messages (
-                        id SERIAL PRIMARY KEY,
-                        name TEXT NOT NULL,
-                        email TEXT NOT NULL,
-                        message TEXT NOT NULL,
-                        created_at TEXT NOT NULL,
-                        status TEXT NOT NULL DEFAULT 'Analysis pending',
-                        category TEXT,
-                        priority TEXT,
-                        sentiment TEXT,
-                        recommended_action TEXT,
-                        details_json TEXT,
-                        extracted_entities_json TEXT,
-                        missing_information_json TEXT,
-                        suggested_reply TEXT,
-                        suggested_replies_json TEXT,
-                        edited_reply TEXT,
-                        review_required INTEGER NOT NULL DEFAULT 0,
-                        review_reason TEXT,
-                        error_message TEXT,
-                        action_completed INTEGER NOT NULL DEFAULT 0,
-                        replied_at TEXT,
-                        retry_count INTEGER NOT NULL DEFAULT 0,
-                        source TEXT NOT NULL DEFAULT 'web',
-                        email_message_id TEXT,
-                        subject TEXT
+                try:
+                    self._execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS messages (
+                            id SERIAL PRIMARY KEY,
+                            name TEXT NOT NULL,
+                            email TEXT NOT NULL,
+                            message TEXT NOT NULL,
+                            created_at TEXT NOT NULL,
+                            status TEXT NOT NULL DEFAULT 'Analysis pending',
+                            category TEXT,
+                            priority TEXT,
+                            sentiment TEXT,
+                            recommended_action TEXT,
+                            details_json TEXT,
+                            extracted_entities_json TEXT,
+                            missing_information_json TEXT,
+                            suggested_reply TEXT,
+                            suggested_replies_json TEXT,
+                            edited_reply TEXT,
+                            review_required INTEGER NOT NULL DEFAULT 0,
+                            review_reason TEXT,
+                            error_message TEXT,
+                            action_completed INTEGER NOT NULL DEFAULT 0,
+                            replied_at TEXT,
+                            retry_count INTEGER NOT NULL DEFAULT 0,
+                            source TEXT NOT NULL DEFAULT 'web',
+                            email_message_id TEXT,
+                            subject TEXT
+                        )
+                        """
                     )
-                    """
-                )
-                self._conn.commit()
+                    self._conn.commit()
+                except Exception as exc:
+                    logger.warning("Skipping CREATE TABLE IF NOT EXISTS messages due to error: %s", exc)
+                    try:
+                        self._conn.rollback()
+                    except Exception:
+                        pass
 
                 existing_cols: set[str] = set()
                 try:
