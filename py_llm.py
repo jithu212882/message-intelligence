@@ -13,6 +13,7 @@ from pydantic import BaseModel
 
 from py_config import settings
 from py_db import MessageDatabase
+from py_knowledge import lookup_knowledge
 from py_validator import CATEGORIES, PRIORITIES, SENTIMENTS, validate_analysis
 
 logger = logging.getLogger("message_intelligence")
@@ -311,6 +312,34 @@ def _call_gemini(message_text: str, api_key: str, model: str, received_at: str) 
     return json.loads(cleaned_text)
 
 
+def _build_enriched_prompt(
+    message_text: str,
+    received_at: str,
+    thread_history: Optional[list[dict[str, Any]]] = None,
+    few_shot_examples: Optional[list[dict[str, str]]] = None,
+    knowledge_snippets: Optional[list[dict[str, str]]] = None,
+) -> str:
+    sections: list[str] = [f"Received At: {received_at}"]
+    if thread_history:
+        history_lines = []
+        for item in thread_history[-4:]:
+            sender = item.get("name") or item.get("email") or "Sender"
+            body = (item.get("message") or "")[:300]
+            history_lines.append(f"- [{item.get('createdAt', '')}] {sender}: {body}")
+        sections.append("Prior Thread Context:\n" + "\n".join(history_lines))
+    if knowledge_snippets:
+        kb_lines = [f"- {s['title']}: {s['content']}" for s in knowledge_snippets]
+        sections.append("Relevant Company Knowledge:\n" + "\n".join(kb_lines))
+    if few_shot_examples:
+        ex_lines = [
+            f"- Category: {ex['category']} | Customer: {ex['message'][:150]} -> Approved Reply: {ex['approvedReply']}"
+            for ex in few_shot_examples[:3]
+        ]
+        sections.append("Recent Operator-Approved Reply Examples:\n" + "\n".join(ex_lines))
+    sections.append(f"Message:\n{message_text}")
+    return "\n\n".join(sections)
+
+
 def analyze_with_llm(
     message_text: str,
     llm_client: Optional[Callable[[str], dict[str, Any]]] = None,
@@ -318,11 +347,21 @@ def analyze_with_llm(
     model: Optional[str] = None,
     api_key: Optional[str] = None,
     received_at: Optional[str] = None,
+    thread_history: Optional[list[dict[str, Any]]] = None,
+    few_shot_examples: Optional[list[dict[str, str]]] = None,
+    knowledge_snippets: Optional[list[dict[str, str]]] = None,
 ) -> dict[str, Any]:
     if not isinstance(message_text, str) or not message_text.strip():
         raise ValueError("Message text is required")
 
     ts = received_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    enriched_prompt = _build_enriched_prompt(
+        message_text,
+        ts,
+        thread_history=thread_history,
+        few_shot_examples=few_shot_examples,
+        knowledge_snippets=knowledge_snippets,
+    )
 
     if llm_client is not None:
         parsed = llm_client(message_text)
@@ -331,10 +370,10 @@ def analyze_with_llm(
         chosen_key = api_key if api_key is not None else settings.llm_api_key
         if chosen_provider == "gemini":
             chosen_model = model or settings.llm_model or "gemini-3.5-flash-lite"
-            parsed = _call_gemini(message_text, chosen_key, chosen_model, ts)
+            parsed = _call_gemini(enriched_prompt, chosen_key, chosen_model, ts)
         else:
             chosen_model = model or settings.llm_model or "gpt-4o-mini"
-            parsed = _call_openai(message_text, chosen_key, chosen_model, ts)
+            parsed = _call_openai(enriched_prompt, chosen_key, chosen_model, ts)
 
     return validate_analysis(parsed, message_text)
 
@@ -348,7 +387,19 @@ def analyze_message_sync(
 ) -> Optional[dict[str, Any]]:
     """Run immediate analysis on a stored message; mark Analysis failed on error."""
     try:
-        analysis = analyze_with_llm(message_text, llm_client=llm_client, received_at=received_at)
+        record = db.get_message_by_id(msg_id) or {}
+        thread_id = record.get("threadId") or ""
+        thread_history = db.get_thread_history(thread_id, exclude_msg_id=msg_id, limit=4) if thread_id else []
+        few_shot_examples = db.get_recent_approved_examples(limit=3)
+        knowledge_snippets = lookup_knowledge(message_text, top_k=3)
+        analysis = analyze_with_llm(
+            message_text,
+            llm_client=llm_client,
+            received_at=received_at,
+            thread_history=thread_history,
+            few_shot_examples=few_shot_examples,
+            knowledge_snippets=knowledge_snippets,
+        )
         return db.update_analysis_success(msg_id, analysis)
     except Exception as exc:
         logger.error("Message %s analysis failed: %s", msg_id, exc)

@@ -4,6 +4,7 @@ import base64
 import email
 import imaplib
 import logging
+import re
 import smtplib
 from email.header import decode_header
 from email.message import EmailMessage
@@ -116,6 +117,11 @@ def sync_gmail_inbox(
                 skipped += 1
                 continue
 
+            refs_hdr = (parsed.get("References") or "").strip()
+            in_reply_hdr = (parsed.get("In-Reply-To") or "").strip()
+            norm_subj = re.sub(r"^(re|fwd?):\s*", "", subject, flags=re.IGNORECASE).strip().lower()
+            thread_id = (refs_hdr.split()[0] if refs_hdr else "") or in_reply_hdr or msg_id_header or f"subj:{norm_subj}"
+
             full_message = f"Subject: {subject}\n\n{body_text}" if subject != "(No subject)" else body_text
             created = db.create_message(
                 name=display_name[:120],
@@ -125,6 +131,8 @@ def sync_gmail_inbox(
                 email_message_id=msg_id_header or None,
                 subject=subject[:300],
                 created_at=created_at,
+                thread_id=thread_id[:300],
+                received_at=created_at,
             )
             analyze_message_sync(
                 created["id"],
