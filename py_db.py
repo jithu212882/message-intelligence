@@ -4,7 +4,7 @@ import json
 import logging
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -114,7 +114,11 @@ class MessageDatabase:
                             retry_count INTEGER NOT NULL DEFAULT 0,
                             source TEXT NOT NULL DEFAULT 'web',
                             email_message_id TEXT,
-                            subject TEXT
+                            subject TEXT,
+                            thread_id TEXT,
+                            received_at TEXT,
+                            sla_due_at TEXT,
+                            reply_mode TEXT
                         )
                         """
                     )
@@ -149,6 +153,10 @@ class MessageDatabase:
                     "source": "TEXT NOT NULL DEFAULT 'web'",
                     "email_message_id": "TEXT",
                     "subject": "TEXT",
+                    "thread_id": "TEXT",
+                    "received_at": "TEXT",
+                    "sla_due_at": "TEXT",
+                    "reply_mode": "TEXT",
                 }
                 for col_name, col_type in migrations.items():
                     if existing_cols and col_name in existing_cols:
@@ -225,6 +233,10 @@ class MessageDatabase:
                     "source": "TEXT NOT NULL DEFAULT 'web'",
                     "email_message_id": "TEXT",
                     "subject": "TEXT",
+                    "thread_id": "TEXT",
+                    "received_at": "TEXT",
+                    "sla_due_at": "TEXT",
+                    "reply_mode": "TEXT",
                 }
                 for col_name, col_type in migrations.items():
                     if col_name not in existing_cols:
@@ -296,7 +308,36 @@ class MessageDatabase:
             "source": row["source"] if "source" in row_keys and row["source"] else "web",
             "emailMessageId": row["email_message_id"] if "email_message_id" in row_keys and row["email_message_id"] else "",
             "subject": row["subject"] if "subject" in row_keys and row["subject"] else "",
+            "threadId": row["thread_id"] if "thread_id" in row_keys and row["thread_id"] else "",
+            "receivedAt": row["received_at"] if "received_at" in row_keys and row["received_at"] else row["created_at"],
+            "slaDueAt": row["sla_due_at"] if "sla_due_at" in row_keys and row["sla_due_at"] else "",
+            "slaBreached": MessageDatabase._is_sla_breached(
+                row["status"],
+                row["sla_due_at"] if "sla_due_at" in row_keys and row["sla_due_at"] else "",
+            ),
+            "replyMode": row["reply_mode"] if "reply_mode" in row_keys and row["reply_mode"] else "",
         }
+
+    @staticmethod
+    def _compute_sla_due_at(priority: str, received_at: str) -> str:
+        hours_map = {"High": 2, "Medium": 12, "Low": 24}
+        hours = hours_map.get(priority, 12)
+        try:
+            base = datetime.fromisoformat(received_at.replace("Z", "+00:00"))
+        except Exception:
+            base = datetime.now(timezone.utc)
+        due = base.astimezone(timezone.utc) + timedelta(hours=hours)
+        return due.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+    @staticmethod
+    def _is_sla_breached(status: str, sla_due_at: str) -> bool:
+        if status == "Replied" or not sla_due_at:
+            return False
+        try:
+            due = datetime.fromisoformat(sla_due_at.replace("Z", "+00:00"))
+            return datetime.now(timezone.utc) > due.astimezone(timezone.utc)
+        except Exception:
+            return False
 
     def create_message(
         self,
@@ -307,8 +348,11 @@ class MessageDatabase:
         email_message_id: Optional[str] = None,
         subject: Optional[str] = None,
         created_at: Optional[str] = None,
+        thread_id: Optional[str] = None,
+        received_at: Optional[str] = None,
     ) -> dict[str, Any]:
         ts = created_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        rec_ts = received_at or ts
         values = (
             name.strip(),
             email.strip(),
@@ -318,13 +362,15 @@ class MessageDatabase:
             source,
             email_message_id,
             subject,
+            thread_id,
+            rec_ts,
         )
         with self._lock:
             if self._is_postgres:
                 cur = self._execute(
                     """
-                    INSERT INTO messages (name, email, message, created_at, status, source, email_message_id, subject)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO messages (name, email, message, created_at, status, source, email_message_id, subject, thread_id, received_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     RETURNING id
                     """,
                     values,
@@ -335,8 +381,8 @@ class MessageDatabase:
             else:
                 cur = self._execute(
                     """
-                    INSERT INTO messages (name, email, message, created_at, status, source, email_message_id, subject)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO messages (name, email, message, created_at, status, source, email_message_id, subject, thread_id, received_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     values,
                 )
@@ -345,6 +391,59 @@ class MessageDatabase:
         result = self.get_message_by_id(msg_id)
         assert result is not None
         return result
+
+    def get_thread_history(
+        self,
+        thread_id: str,
+        exclude_msg_id: Optional[int] = None,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        if not thread_id:
+            return []
+        with self._lock:
+            if exclude_msg_id is not None:
+                rows = self._execute(
+                    "SELECT * FROM messages WHERE thread_id = ? AND id != ? ORDER BY id ASC LIMIT ?",
+                    (thread_id, exclude_msg_id, limit),
+                ).fetchall()
+            else:
+                rows = self._execute(
+                    "SELECT * FROM messages WHERE thread_id = ? ORDER BY id ASC LIMIT ?",
+                    (thread_id, limit),
+                ).fetchall()
+        return [self._format_row(r) for r in rows if r is not None]
+
+    def get_recent_approved_examples(
+        self,
+        category: Optional[str] = None,
+        limit: int = 3,
+    ) -> list[dict[str, str]]:
+        with self._lock:
+            if category:
+                rows = self._execute(
+                    "SELECT category, message, suggested_reply, edited_reply, reply_mode FROM messages "
+                    "WHERE status = 'Replied' AND category = ? ORDER BY id DESC LIMIT ?",
+                    (category, limit),
+                ).fetchall()
+            else:
+                rows = self._execute(
+                    "SELECT category, message, suggested_reply, edited_reply, reply_mode FROM messages "
+                    "WHERE status = 'Replied' ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        examples: list[dict[str, str]] = []
+        for r in rows:
+            final_reply = r["edited_reply"] if r["edited_reply"] is not None else (r["suggested_reply"] or "")
+            if final_reply.strip():
+                examples.append(
+                    {
+                        "category": r["category"] or "",
+                        "message": (r["message"] or "")[:300],
+                        "approvedReply": final_reply[:400],
+                        "replyMode": r["reply_mode"] or "as_is",
+                    }
+                )
+        return examples
 
     def find_by_email_message_id(self, email_message_id: str) -> Optional[dict[str, Any]]:
         if not email_message_id:
@@ -411,6 +510,9 @@ class MessageDatabase:
         return [self._format_row(r) for r in rows if r is not None]
 
     def update_analysis_success(self, msg_id: int, analysis: dict[str, Any]) -> Optional[dict[str, Any]]:
+        existing = self.get_message_by_id(msg_id)
+        received_ts = (existing or {}).get("receivedAt") or (existing or {}).get("createdAt") or ""
+        sla_due_at = self._compute_sla_due_at(analysis["priority"], received_ts)
         with self._lock:
             self._execute(
                 """
@@ -427,6 +529,7 @@ class MessageDatabase:
                     suggested_replies_json = ?,
                     review_required = ?,
                     review_reason = ?,
+                    sla_due_at = ?,
                     error_message = ''
                 WHERE id = ?
                 """,
@@ -443,6 +546,7 @@ class MessageDatabase:
                     json.dumps(analysis.get("suggestedReplies", [analysis["suggestedReply"]])),
                     1 if analysis.get("reviewRequired") else 0,
                     analysis.get("reviewReason", ""),
+                    sla_due_at,
                     msg_id,
                 ),
             )
@@ -487,8 +591,10 @@ class MessageDatabase:
         status: Optional[str] = None,
         edited_reply: Optional[str] = None,
         action_completed: Optional[bool] = None,
+        reply_mode: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
-        if self.get_message_by_id(msg_id) is None:
+        existing = self.get_message_by_id(msg_id)
+        if existing is None:
             return None
         with self._lock:
             if edited_reply is not None:
@@ -499,9 +605,19 @@ class MessageDatabase:
                     if status == "Replied"
                     else None
                 )
+                resolved_mode = reply_mode
+                if status == "Replied" and not resolved_mode:
+                    ai_options = existing.get("suggestedReplies") or []
+                    final_text = (edited_reply if edited_reply is not None else existing.get("suggestedReply", "")).strip()
+                    if not ai_options:
+                        resolved_mode = "manual"
+                    elif final_text in [opt.strip() for opt in ai_options]:
+                        resolved_mode = "as_is"
+                    else:
+                        resolved_mode = "edited"
                 self._execute(
-                    "UPDATE messages SET status = ?, replied_at = ? WHERE id = ?",
-                    (status, replied_at, msg_id),
+                    "UPDATE messages SET status = ?, replied_at = ?, reply_mode = ? WHERE id = ?",
+                    (status, replied_at, resolved_mode, msg_id),
                 )
             if action_completed is not None:
                 self._execute(
