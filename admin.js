@@ -189,6 +189,9 @@
         if (msg.status === 'Analysis failed') {
           statusTag.className = 'tag tag-priority-high';
           statusTag.textContent = 'Analysis failed';
+        } else if (msg.slaBreached && msg.status !== 'Replied') {
+          statusTag.className = 'tag tag-priority-high';
+          statusTag.textContent = 'SLA overdue';
         } else {
           statusTag.className = 'tag';
           statusTag.textContent = msg.reviewRequired && msg.status !== 'Replied'

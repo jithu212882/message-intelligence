@@ -170,32 +170,22 @@ def create_app(
             gmail_state["lastError"] = str(exc)[:200]
             raise HTTPException(status_code=502, detail=f"Gmail sync failed: {exc}")
 
-    @app.post("/messages", status_code=status.HTTP_201_CREATED)
-    async def create_message(request: Request) -> dict[str, Any]:
-        try:
-            body = await request.json()
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid request body.")
-
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=400, detail="Request body is required.")
-
-        name = body.get("name")
-        email_addr = body.get("email")
-        message = body.get("message")
-
-        if not isinstance(name, str) or not name.strip():
-            raise HTTPException(status_code=400, detail="Name is required.")
-        if len(name.strip()) > 120:
-            raise HTTPException(status_code=400, detail="Name must be 120 characters or fewer.")
-        if not isinstance(email_addr, str) or not EMAIL_REGEX.match(email_addr.strip()) or len(email_addr.strip()) > 200:
-            raise HTTPException(status_code=400, detail="A valid email address is required.")
-        if not isinstance(message, str) or not message.strip():
-            raise HTTPException(status_code=400, detail="Message is required.")
-        if len(message.strip()) > max_len:
-            raise HTTPException(status_code=400, detail=f"Message must be {max_len} characters or fewer.")
-
-        created = database.create_message(name, email_addr, message, source="web")
+    def _ingest_and_analyze(
+        name: str,
+        email_addr: str,
+        message: str,
+        source: str = "web",
+        thread_id: Optional[str] = None,
+        subject: Optional[str] = None,
+    ) -> dict[str, Any]:
+        created = database.create_message(
+            name,
+            email_addr,
+            message,
+            source=source,
+            thread_id=thread_id,
+            subject=subject,
+        )
         analyzed = analyze_message_sync(
             created["id"],
             created["message"],
@@ -209,6 +199,66 @@ def create_app(
             "status": final_record["status"],
             "createdAt": final_record["createdAt"],
         }
+
+    @app.post("/messages", status_code=status.HTTP_201_CREATED)
+    async def create_message(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid request body.")
+
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body is required.")
+
+        name = body.get("name")
+        email_addr = body.get("email")
+        message = body.get("message")
+        source = body.get("source") if isinstance(body.get("source"), str) and body.get("source").strip() else "web"
+        thread_id = body.get("threadId") if isinstance(body.get("threadId"), str) else None
+
+        if not isinstance(name, str) or not name.strip():
+            raise HTTPException(status_code=400, detail="Name is required.")
+        if len(name.strip()) > 120:
+            raise HTTPException(status_code=400, detail="Name must be 120 characters or fewer.")
+        if not isinstance(email_addr, str) or not EMAIL_REGEX.match(email_addr.strip()) or len(email_addr.strip()) > 200:
+            raise HTTPException(status_code=400, detail="A valid email address is required.")
+        if not isinstance(message, str) or not message.strip():
+            raise HTTPException(status_code=400, detail="Message is required.")
+        if len(message.strip()) > max_len:
+            raise HTTPException(status_code=400, detail=f"Message must be {max_len} characters or fewer.")
+
+        return _ingest_and_analyze(name, email_addr, message, source=source.strip(), thread_id=thread_id)
+
+    @app.get("/api/webhooks/whatsapp")
+    def verify_whatsapp_webhook(request: Request) -> Response:
+        mode = request.query_params.get("hub.mode")
+        token = request.query_params.get("hub.verify_token")
+        challenge = request.query_params.get("hub.challenge", "")
+        if mode == "subscribe" and settings.whatsapp_verify_token and token == settings.whatsapp_verify_token:
+            return Response(content=challenge, media_type="text/plain")
+        raise HTTPException(status_code=403, detail="Invalid WhatsApp webhook verification token.")
+
+    @app.post("/api/webhooks/whatsapp", status_code=status.HTTP_201_CREATED)
+    async def ingest_whatsapp_webhook(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON payload.")
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON object required.")
+        sender_name = str(body.get("name") or body.get("from") or "WhatsApp User").strip()[:120]
+        sender_contact = str(body.get("email") or body.get("from") or "whatsapp@unknown.local").strip()[:200]
+        text = str(body.get("message") or body.get("text") or "").strip()
+        thread_id = str(body.get("threadId") or body.get("from") or "").strip() or None
+        if not text:
+            raise HTTPException(status_code=400, detail="Message text is required.")
+        return _ingest_and_analyze(
+            sender_name,
+            sender_contact,
+            text[:max_len],
+            source="whatsapp",
+            thread_id=thread_id,
+        )
 
     @app.post("/analyze")
     def analyze_direct(payload: AnalyzeRequest) -> dict[str, Any]:
@@ -351,7 +401,7 @@ def create_app(
 
         sent_via_email = False
         should_email = existing.get("source") == "gmail" or body.get("sendEmail") is True
-        can_email = settings.resend_configured or settings.gmail_configured
+        can_email = settings.gmail_oauth_configured or settings.resend_configured or settings.gmail_configured
         if should_email and can_email and EMAIL_REGEX.match(existing.get("email", "")):
             try:
                 send_gmail_reply(
