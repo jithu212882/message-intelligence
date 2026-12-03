@@ -38,6 +38,8 @@ class Settings:
     groq_api_key: str = _clean_env("GROQ_API_KEY")
     database_url: str = _clean_env("DATABASE_URL", "")
     db_path: str = _clean_env("DB_PATH", str(BASE_DIR / "data" / "messages.db"))
+    knowledge_base_path: str = _clean_env("KNOWLEDGE_BASE_PATH", str(BASE_DIR / "data" / "knowledge_base.json"))
+    whatsapp_verify_token: str = _clean_env("WHATSAPP_VERIFY_TOKEN", "")
     max_message_length: int = 5000
     gmail_user: str = _clean_env("GMAIL_USER", "artificialintelligenceppt@gmail.com")
     gmail_app_password: str = _clean_env("GMAIL_APP_PASSWORD", "").replace(" ", "")
